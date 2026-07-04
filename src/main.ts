@@ -3,7 +3,7 @@ import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 
 import { parseSubtitle, type ParsedSubtitle } from "./lib/subtitle";
 import type { Cue } from "./lib/subtitle/types";
-import { LlmClient, reasoningEffortFor, type FetchLike, type LlmConfig } from "./lib/llm/client";
+import { LlmClient, LlmError, reasoningEffortFor, type FetchLike, type LlmConfig } from "./lib/llm/client";
 import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
 import { translateCues } from "./lib/translate/engine";
 import { parseGlossary } from "./lib/translate/glossary";
@@ -71,7 +71,11 @@ function msg(err: unknown): string {
 }
 
 function isAbort(err: unknown): boolean {
-  return err instanceof DOMException && err.name === "AbortError";
+  // Cancelling mid-request surfaces as LlmError("aborted"), not a DOMException.
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof LlmError && err.kind === "aborted")
+  );
 }
 
 let toastTimer: number | undefined;
@@ -295,6 +299,7 @@ function applySettings(s: AppSettings): void {
   el<HTMLSelectElement>("targetLang").value = s.targetLang;
   el<HTMLInputElement>("batchSize").value = String(s.batchSize);
   el<HTMLInputElement>("contextLines").value = String(s.contextLines);
+  el<HTMLInputElement>("parallelRequests").value = String(s.parallelRequests);
   el<HTMLInputElement>("temperature").value = String(s.temperature);
   el<HTMLTextAreaElement>("contextNote").value = s.contextNote;
   el<HTMLTextAreaElement>("glossary").value = s.glossary;
@@ -320,6 +325,7 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
     targetLang: el<HTMLSelectElement>("targetLang").value,
     batchSize: int("batchSize", 10),
     contextLines: int("contextLines", 6),
+    parallelRequests: Math.max(1, int("parallelRequests", 1)),
     temperature: parseFloat(el<HTMLInputElement>("temperature").value) || 0,
     contextNote: el<HTMLTextAreaElement>("contextNote").value,
     glossary: el<HTMLTextAreaElement>("glossary").value,
@@ -418,7 +424,7 @@ function renderPreview(p: ParsedSubtitle): void {
 
     const orig = document.createElement("div");
     orig.className = "cell orig";
-    orig.textContent = cue.text; // source, captured before translation mutates it
+    orig.textContent = cue.source ?? cue.text;
 
     const trans = document.createElement("div");
     trans.className = "cell trans";
@@ -502,6 +508,18 @@ function refreshTranslationCells(): void {
     }
     updateBadge(cue);
   }
+}
+
+// Progress ticks fire once per translated line; refreshing the whole table on
+// each would be quadratic on large files. Coalesce to one refresh per frame.
+let refreshQueued = false;
+function queueRefreshTranslationCells(): void {
+  if (refreshQueued) return;
+  refreshQueued = true;
+  requestAnimationFrame(() => {
+    refreshQueued = false;
+    refreshTranslationCells();
+  });
 }
 
 // ---- actions ----------------------------------------------------------------
@@ -594,6 +612,7 @@ async function translate(): Promise<void> {
       targetName: promptName(settings.targetLang),
       batchSize: settings.batchSize,
       contextLines: settings.contextLines,
+      concurrency: settings.parallelRequests,
       contextNote: settings.contextNote,
       glossary: parseGlossary(settings.glossary),
       tone: settings.tone,
@@ -659,7 +678,7 @@ function updateProgress(done: number, total: number): void {
     if (rate > 0) extra = ` · ${rate.toFixed(1)} lines/s · ~${fmtDuration((total - done) / rate)} left`;
   }
   el("progressText").textContent = `${done} / ${total} (${pct}%)${extra}`;
-  refreshTranslationCells();
+  queueRefreshTranslationCells();
 }
 
 function replaceAll(): void {
@@ -779,7 +798,7 @@ function wireEvents(): void {
     // A key just appeared/changed -> probe the key-gated endpoint now.
     if (canDiscoverModels()) void testConnection();
   });
-  for (const id of ["sourceLang", "model", "batchSize", "contextLines", "temperature", "contextNote", "glossary", "tone", "refine", "reasoning"]) {
+  for (const id of ["sourceLang", "model", "batchSize", "contextLines", "parallelRequests", "temperature", "contextNote", "glossary", "tone", "refine", "reasoning"]) {
     el(id).addEventListener("change", persist);
   }
   setupModelDropdown();

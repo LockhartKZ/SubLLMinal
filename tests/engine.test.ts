@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import type { ChatBackend, ChatMessage } from "../src/lib/llm/client";
+import { LlmError, type ChatBackend, type ChatMessage } from "../src/lib/llm/client";
 import { parseTranslations } from "../src/lib/translate/prompt";
 import { translateCues, reconcileTokens } from "../src/lib/translate/engine";
 import { RLE, LRE, PDF } from "../src/lib/translate/bidi";
@@ -270,6 +270,84 @@ describe("translateCues", () => {
     });
     // total = 3 cues + 2 translatable refine units = 5
     expect(seen.at(-1)).toEqual([5, 5]);
+  });
+
+  it("translates from cue.source, not the current (already translated) text", async () => {
+    const cues = [{ id: "0", text: "HOLA — a previous translation", source: "hello" }];
+    await translateCues({
+      cues,
+      backend: new MockBackend(),
+      sourceName: "English",
+      targetName: "Spanish",
+    });
+    expect(cues[0].text).toBe("HELLO");
+  });
+
+  it("retries transient errors instead of failing the run", async () => {
+    const inner = new MockBackend();
+    let failures = 2;
+    const backend: ChatBackend = {
+      async chat(messages: ChatMessage[]) {
+        if (failures-- > 0) throw new LlmError("connection reset", "network");
+        return inner.chat(messages);
+      },
+    };
+    const cues = [{ id: "0", text: "hello" }];
+    await translateCues({
+      cues,
+      backend,
+      sourceName: "English",
+      targetName: "Spanish",
+      retryDelayMs: 0,
+    });
+    expect(cues[0].text).toBe("HELLO");
+  });
+
+  it("does not retry non-transient errors (e.g. 401)", async () => {
+    let calls = 0;
+    const backend: ChatBackend = {
+      async chat() {
+        calls++;
+        throw new LlmError("Server returned 401 Unauthorized", "http", 401);
+      },
+    };
+    await expect(
+      translateCues({
+        cues: [{ id: "0", text: "hello" }],
+        backend,
+        sourceName: "English",
+        targetName: "Spanish",
+        retryDelayMs: 0,
+      }),
+    ).rejects.toThrow("401");
+    expect(calls).toBe(1);
+  });
+
+  it("runs batches in parallel when concurrency > 1 and translates all lines", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const inner = new MockBackend();
+    const backend: ChatBackend = {
+      async chat(messages: ChatMessage[]) {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        const reply = await inner.chat(messages);
+        inFlight--;
+        return reply;
+      },
+    };
+    const cues = Array.from({ length: 6 }, (_, i) => ({ id: String(i), text: `line ${i}` }));
+    await translateCues({
+      cues,
+      backend,
+      sourceName: "English",
+      targetName: "Spanish",
+      batchSize: 2,
+      concurrency: 3,
+    });
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(cues.map((c) => c.text)).toEqual(cues.map((_, i) => `LINE ${i}`));
   });
 
   it("rejects when the signal is already aborted", async () => {

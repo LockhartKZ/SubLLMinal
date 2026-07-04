@@ -77,6 +77,10 @@
             <input id="contextLines" type="number" min="0" max="40" />
             <small class="muted">How many already-translated lines to show the model for continuity (tone, names, gender). 0 disables context.</small>
           </label>
+          <label>Parallel requests
+            <input id="parallelRequests" type="number" min="1" max="8" />
+            <small class="muted">Batches translated at once. 1 keeps full context continuity; higher is much faster on cloud endpoints. Most local servers handle one request at a time anyway.</small>
+          </label>
           <label>Tone / formality
             <select id="tone"></select>
             <small class="muted">Register to aim for. Formal/Informal also nudge the polite vs familiar "you" (vous/Sie vs tu/du) where the language has one.</small>

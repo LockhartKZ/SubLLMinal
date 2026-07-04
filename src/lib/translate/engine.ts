@@ -1,4 +1,4 @@
-import type { ChatBackend } from "../llm/client";
+import { isTransientLlmError, type ChatBackend, type ChatMessage } from "../llm/client";
 import type { Cue } from "../subtitle/types";
 import {
   maskTags,
@@ -29,6 +29,19 @@ export interface TranslateParams {
   batchSize?: number; // default 10
   contextLines?: number; // default 6
   maxRetries?: number; // default 2
+  /**
+   * Batches translated in parallel (default 1 = fully sequential). Values >1
+   * speed up cloud endpoints considerably; context continuity becomes
+   * best-effort (a batch sees whatever earlier lines have finished). Local
+   * single-slot servers (LM Studio, llama.cpp default) serialize requests
+   * anyway, so >1 buys little there.
+   */
+  concurrency?: number;
+  /**
+   * Base delay between transient-error retries (network/timeout/429/5xx),
+   * default 1000ms; grows linearly per attempt. Tests pass 0.
+   */
+  retryDelayMs?: number;
   /** Free-text background about the material, injected into the system prompt. */
   contextNote?: string;
   /** Term mappings the model must honour; injected into the system prompt. */
@@ -72,10 +85,14 @@ export async function translateCues(params: TranslateParams): Promise<void> {
   const batchSize = Math.max(1, params.batchSize ?? 10);
   const contextLines = Math.max(0, params.contextLines ?? 6);
   const maxRetries = Math.max(0, params.maxRetries ?? 2);
+  const concurrency = Math.max(1, params.concurrency ?? 1);
+  const retryDelayMs = params.retryDelayMs ?? 1000;
   const tone = toneInstruction(params.tone ?? "");
 
   const prepared: Prepared[] = cues.map((cue) => {
-    const { masked, map } = maskTags(cue.text);
+    // Translate from the immutable source (parsers always set it); `cue.text`
+    // may already hold a previous translation or a manual edit.
+    const { masked, map } = maskTags(cue.source ?? cue.text);
     return { cue, masked, map, translatable: hasTranslatableText(masked) };
   });
 
@@ -90,6 +107,22 @@ export async function translateCues(params: TranslateParams): Promise<void> {
 
   const ensureNotAborted = () => {
     if (params.signal?.aborted) throw new DOMException("Translation cancelled", "AbortError");
+  };
+
+  // One network blip or 429 must not kill a long run: retry transient errors
+  // a couple of times with a short growing delay, then give up for real.
+  const chat = async (messages: ChatMessage[]): Promise<string> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await backend.chat(messages, params.signal);
+      } catch (err) {
+        if (attempt >= TRANSIENT_RETRIES || !isTransientLlmError(err) || params.signal?.aborted) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, retryDelayMs * (attempt + 1)));
+        ensureNotAborted();
+      }
+    }
   };
 
   // Render a masked translation into the cue: fix RTL bidi on the MASKED text
@@ -113,7 +146,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
   const runGroup = async (items: Prepared[], strict: boolean): Promise<Set<string>> => {
     const batch: BatchLine[] = items.map((p) => ({ id: p.cue.id, masked: p.masked }));
     const messages = buildMessages(sourceName, targetName, batch, context.slice(-contextLines), strict, params.contextNote, params.glossary, tone);
-    const reply = await backend.chat(messages, params.signal);
+    const reply = await chat(messages);
     const map = parseTranslations(reply);
     const failed = new Set<string>();
     for (const p of items) {
@@ -136,14 +169,13 @@ export async function translateCues(params: TranslateParams): Promise<void> {
       params.glossary,
       tone,
     );
-    const reply = await backend.chat(messages, params.signal);
+    const reply = await chat(messages);
     const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply);
     commit(p, sameTokens(p.masked, parsed) ? parsed : reconcileTokens(p.masked, parsed));
   };
 
-  for (let i = 0; i < translatables.length; i += batchSize) {
+  const processBatch = async (slice: Prepared[]): Promise<void> => {
     ensureNotAborted();
-    const slice = translatables.slice(i, i + batchSize);
     let failed = await runGroup(slice, false);
 
     for (let attempt = 0; attempt < maxRetries && failed.size > 0; attempt++) {
@@ -156,47 +188,88 @@ export async function translateCues(params: TranslateParams): Promise<void> {
       ensureNotAborted();
       await translateSingle(p);
     }
+  };
+
+  const batches: Prepared[][] = [];
+  for (let i = 0; i < translatables.length; i += batchSize) {
+    batches.push(translatables.slice(i, i + batchSize));
   }
 
-  if (params.refine) await refinePass();
+  await runPool(concurrency, batches.length, (i) => processBatch(batches[i]));
 
   // Second pass: ask the model to improve each batch's draft. Best-effort —
-  // one call per batch, no retry/fallback; a refinement that fails id/token
+  // one call per batch, no fallback; a refinement that fails id/token
   // validation is dropped so the (already valid) first-pass draft is kept.
-  async function refinePass(): Promise<void> {
-    for (let i = 0; i < translatables.length; i += batchSize) {
-      ensureNotAborted();
-      const slice = translatables.slice(i, i + batchSize);
-      const batch: RefineLine[] = slice.map((p) => ({
-        id: p.cue.id,
-        source: p.masked,
-        draft: p.draftMasked ?? p.masked,
-      }));
-      const messages = buildRefineMessages(
-        sourceName,
-        targetName,
-        batch,
-        params.contextNote,
-        params.glossary,
-        tone,
-      );
+  async function refineBatch(slice: Prepared[]): Promise<void> {
+    ensureNotAborted();
+    const batch: RefineLine[] = slice.map((p) => ({
+      id: p.cue.id,
+      source: p.masked,
+      draft: p.draftMasked ?? p.masked,
+    }));
+    const messages = buildRefineMessages(
+      sourceName,
+      targetName,
+      batch,
+      params.contextNote,
+      params.glossary,
+      tone,
+    );
 
-      let map: Map<string, string> | null = null;
-      try {
-        map = parseTranslations(await backend.chat(messages, params.signal));
-      } catch (err) {
-        if (params.signal?.aborted) throw err;
-        // A flaky refine call must not discard good drafts: keep them, move on.
-      }
+    let map: Map<string, string> | null = null;
+    try {
+      map = parseTranslations(await chat(messages));
+    } catch (err) {
+      if (params.signal?.aborted) throw err;
+      // A flaky refine call must not discard good drafts: keep them, move on.
+    }
 
-      for (const p of slice) {
-        const cand = map?.get(p.cue.id);
-        if (cand !== undefined && sameTokens(p.masked, cand)) finalize(p, cand);
-        done++;
-        params.onProgress?.(done, total);
-      }
+    for (const p of slice) {
+      const cand = map?.get(p.cue.id);
+      if (cand !== undefined && sameTokens(p.masked, cand)) finalize(p, cand);
+      done++;
+      params.onProgress?.(done, total);
     }
   }
+
+  if (params.refine) {
+    await runPool(concurrency, batches.length, (i) => refineBatch(batches[i]));
+  }
+}
+
+/** Attempts beyond the first for a transient (network/timeout/429/5xx) error. */
+const TRANSIENT_RETRIES = 2;
+
+/**
+ * Run `jobs` async tasks with at most `limit` in flight. The first failure
+ * stops workers from picking up new jobs (batches already in flight finish
+ * and their results are kept) and is rethrown once all workers settle.
+ */
+async function runPool(
+  limit: number,
+  jobs: number,
+  run: (i: number) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  let failed = false;
+  let firstError: unknown;
+  const worker = async () => {
+    while (!failed && next < jobs) {
+      const i = next++;
+      try {
+        await run(i);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+  const workers = Math.max(1, Math.min(limit, jobs));
+  await Promise.all(Array.from({ length: workers }, worker));
+  if (failed) throw firstError;
 }
 
 /** Force `candidate` to carry exactly the formatting tokens of `sourceMasked`. */

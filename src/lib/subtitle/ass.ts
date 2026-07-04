@@ -84,7 +84,7 @@ export function parseAss(input: string): ParsedSubtitle {
     // Only Dialogue lines are translated; Comment lines are left untouched.
     if (section === "[events]" && /^dialogue\s*:/i.test(trimmed)) {
       const { prefix, text } = splitAtTextField(raw, textIndex);
-      const cue: Cue = { id: String(ordinal++), text };
+      const cue: Cue = { id: String(ordinal++), text, source: text };
       // Fields before Text never contain commas, so a naive split is safe here.
       const cols = raw.slice(raw.indexOf(":") + 1).split(",");
       const at = (name: string) => {

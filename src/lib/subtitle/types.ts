@@ -14,6 +14,13 @@ export interface Cue {
   /** Stable id, unique within the file (a stringified ordinal). */
   id: string;
   text: string;
+  /**
+   * The original source-language text, set at parse time and never mutated.
+   * The engine translates from this (falling back to `text` when absent), so
+   * retranslating always starts from the source — even after `text` holds a
+   * previous translation or a manual edit.
+   */
+  source?: string;
   /** Read-only timing metadata in milliseconds, when the format provides it. */
   start?: number;
   end?: number;

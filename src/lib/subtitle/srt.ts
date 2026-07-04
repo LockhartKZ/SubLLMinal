@@ -41,7 +41,7 @@ export function parseSrt(input: string): ParsedSubtitle {
     const timing = lines[1] ?? "";
     const text = lines.slice(2).join("\n");
     const [rawStart, rawEnd] = timing.split("-->");
-    const cue: Cue = { id: String(i), text };
+    const cue: Cue = { id: String(i), text, source: text };
     const start = rawStart ? parseSrtTime(rawStart) : undefined;
     const end = rawEnd ? parseSrtTime(rawEnd) : undefined;
     if (start !== undefined) cue.start = start;

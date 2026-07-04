@@ -59,6 +59,20 @@ export class LlmError extends Error {
   }
 }
 
+/**
+ * Errors worth retrying automatically: network blips, timeouts, rate limits
+ * (429) and server errors (5xx). Auth/4xx errors and cancellations are not —
+ * retrying those just repeats the same failure.
+ */
+export function isTransientLlmError(err: unknown): boolean {
+  return (
+    err instanceof LlmError &&
+    (err.kind === "network" ||
+      err.kind === "timeout" ||
+      (err.kind === "http" && (err.status === 429 || (err.status ?? 0) >= 500)))
+  );
+}
+
 function joinUrl(baseUrl: string, path: string): string {
   return baseUrl.replace(/\/+$/, "") + path;
 }

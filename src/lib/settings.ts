@@ -10,6 +10,8 @@ export interface AppSettings {
   targetLang: string;
   batchSize: number;
   contextLines: number;
+  /** Batches sent in parallel (1 = sequential; >1 mainly speeds up cloud endpoints). */
+  parallelRequests: number;
   temperature: number;
   /** Free-text notes about the material (genre, terminology, names) for the model. */
   contextNote: string;
@@ -34,6 +36,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   targetLang: "ar",
   batchSize: 10,
   contextLines: 6,
+  parallelRequests: 1,
   temperature: 0.2,
   contextNote: "",
   glossary: "",

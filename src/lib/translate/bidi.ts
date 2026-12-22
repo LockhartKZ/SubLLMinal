@@ -28,7 +28,7 @@
  * added are stripped first.
  */
 
-import { BIDI_CONTROLS, LINE_BREAK, tokenRe } from "../subtitle/tags";
+import { BIDI_CONTROLS, LINE_BREAK, maskTags, restoreTags, tokenRe } from "../subtitle/tags";
 
 /** RIGHT-TO-LEFT EMBEDDING — forces RTL base direction for a line. */
 export const RLE = "\u202B";
@@ -91,4 +91,10 @@ export function fixRtlMasked(masked: string, map: string[]): string {
   }
   line += masked.slice(last);
   return out + fixRtlLine(line);
+}
+
+/** The same fix for text with its real tags, such as a line the user edited. */
+export function fixRtlText(text: string): string {
+  const { masked, map } = maskTags(text);
+  return restoreTags(fixRtlMasked(masked, map), map);
 }

@@ -14,6 +14,8 @@ import {
   type LlmConfig,
 } from "./lib/llm/client";
 import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
+import { BIDI_CONTROLS, replaceInText } from "./lib/subtitle/tags";
+import { fixRtlText } from "./lib/translate/bidi";
 import { translateCues } from "./lib/translate/engine";
 import { parseGlossary } from "./lib/translate/glossary";
 import { TONE_OPTIONS } from "./lib/translate/tone";
@@ -22,7 +24,6 @@ import {
   AUTO_DETECT,
   LANGUAGES,
   isRtl,
-  languageByCode,
   promptName,
 } from "./lib/translate/languages";
 import {
@@ -53,6 +54,8 @@ let parsed: ParsedSubtitle | null = null;
 let abort: AbortController | null = null;
 let lastSavedPath: string | null = null;
 let translateStart = 0;
+/** Language of the last run on this file; null before the first one. */
+let runLang: string | null = null;
 /** cue id -> the editable text element inside its translation cell. */
 const transCells = new Map<string, HTMLElement>();
 /** cue id -> the reading-speed warning badge in its translation cell. */
@@ -438,6 +441,7 @@ async function openRecent(): Promise<void> {
 function handleLoaded(file: LoadedFile): void {
   loaded = file;
   parsed = parseSubtitle(file.content, file.format);
+  runLang = null;
   el("fileInfo").textContent =
     `${file.name} — ${parsed.cues.length} line(s) · ${file.format.toUpperCase()}`;
   renderPreview(parsed);
@@ -449,6 +453,24 @@ function handleLoaded(file: LoadedFile): void {
   addRecent(file.path);
 }
 
+/** The language the Translation column is written in. */
+function outputLang(): string {
+  return runLang ?? settings.targetLang;
+}
+
+/** What a cell shows: direction marks are for players, the cell has `dir`. */
+function shownText(cue: Cue): string {
+  return isRtl(outputLang()) ? cue.text.replace(BIDI_CONTROLS, "") : cue.text;
+}
+
+/** Store text the user typed or replaced. */
+function setUserText(cue: Cue, text: string): void {
+  cue.text = isRtl(outputLang()) ? fixRtlText(text) : text;
+  cue.status = "edited";
+  cue.flag = undefined;
+  markEdited();
+}
+
 function markEdited(): void {
   if (parsed) btn("saveBtn").disabled = false;
 }
@@ -458,7 +480,6 @@ function renderPreview(p: ParsedSubtitle): void {
   body.innerHTML = "";
   transCells.clear();
   transBadges.clear();
-  const rtl = isRtl(settings.targetLang);
   const frag = document.createDocumentFragment();
   for (const cue of p.cues) {
     const row = document.createElement("div");
@@ -466,6 +487,7 @@ function renderPreview(p: ParsedSubtitle): void {
 
     const orig = document.createElement("div");
     orig.className = "cell orig";
+    orig.dir = "auto";
     orig.textContent = cue.source ?? cue.text;
 
     const trans = document.createElement("div");
@@ -473,15 +495,9 @@ function renderPreview(p: ParsedSubtitle): void {
     const txt = document.createElement("div");
     txt.className = "txt";
     txt.contentEditable = "true";
-    txt.dir = rtl ? "rtl" : "ltr";
     txt.addEventListener("blur", () => {
       const edited = txt.innerText.replace(/\n+$/, "");
-      if (edited !== cue.text) {
-        cue.text = edited;
-        cue.status = "edited";
-        cue.flag = undefined;
-        markEdited();
-      }
+      if (edited !== shownText(cue)) setUserText(cue, edited);
       updateBadge(cue); // edit may have changed reading speed / length
     });
     const retrans = document.createElement("button");
@@ -502,6 +518,7 @@ function renderPreview(p: ParsedSubtitle): void {
     transBadges.set(cue.id, badge);
   }
   body.append(frag);
+  applyLang();
 }
 
 /**
@@ -536,17 +553,22 @@ function updateBadge(cue: Cue): void {
   badge.hidden = labels.length === 0;
 }
 
-function applyDir(): void {
-  const rtl = isRtl(settings.targetLang);
-  for (const txt of transCells.values()) txt.dir = rtl ? "rtl" : "ltr";
+/** Tell the cells which language they hold: direction, spelling, fonts. */
+function applyLang(): void {
+  const lang = outputLang();
+  for (const txt of transCells.values()) {
+    txt.lang = lang;
+    txt.dir = isRtl(lang) ? "rtl" : "ltr";
+  }
 }
 
 function refreshTranslationCells(): void {
   if (!parsed) return;
   for (const cue of parsed.cues) {
     const cell = transCells.get(cue.id);
-    if (cell && cell !== document.activeElement && cell.textContent !== cue.text) {
-      cell.textContent = cue.text;
+    const text = shownText(cue);
+    if (cell && cell !== document.activeElement && cell.textContent !== text) {
+      cell.textContent = text;
     }
     updateBadge(cue);
   }
@@ -645,6 +667,8 @@ async function translate(): Promise<void> {
   }
 
   setBusy(true);
+  runLang = settings.targetLang;
+  applyLang();
   abort = new AbortController();
   translateStart = Date.now();
   try {
@@ -691,22 +715,26 @@ async function retranslateOne(cue: Cue, txtEl: HTMLElement, button: HTMLButtonEl
     return toast("Set the model in Model & connection first.", true);
   }
   button.disabled = true;
+  if (runLang === null) {
+    runLang = settings.targetLang;
+    applyLang();
+  }
   const before = cue.text;
   try {
     await translateCues({
       cues: [cue],
       backend: new LlmClient(currentConfig(), transport),
       sourceName: promptName(settings.sourceLang),
-      targetName: promptName(settings.targetLang),
+      targetName: promptName(outputLang()),
       batchSize: 1,
       contextLines: 0,
       contextNote: settings.contextNote,
       glossary: parseGlossary(settings.glossary),
       tone: settings.tone,
-      rtl: isRtl(settings.targetLang),
+      rtl: isRtl(outputLang()),
       maxRetries: 2,
     });
-    txtEl.textContent = cue.text;
+    txtEl.textContent = shownText(cue);
     if (cue.text !== before) markEdited();
   } catch (err) {
     toast(`Retranslate failed: ${msg(err)}`, true);
@@ -731,18 +759,17 @@ function updateProgress(done: number, total: number): void {
 
 function replaceAll(): void {
   if (!parsed) return;
-  const find = el<HTMLInputElement>("findInput").value;
+  const find = el<HTMLInputElement>("findInput").value.replace(BIDI_CONTROLS, "");
   if (!find) return toast("Enter text to find.", true);
   const repl = el<HTMLInputElement>("replaceInput").value;
   let count = 0;
   for (const cue of parsed.cues) {
-    if (!cue.text.includes(find)) continue;
-    count += cue.text.split(find).length - 1;
-    cue.text = cue.text.split(find).join(repl);
+    const replaced = replaceInText(shownText(cue), find, repl);
+    if (replaced.count > 0) setUserText(cue, replaced.text);
+    count += replaced.count;
   }
   refreshTranslationCells();
   if (count > 0) {
-    markEdited();
     toast(`Replaced ${count} occurrence(s).`);
   } else {
     toast("No matches.");
@@ -845,7 +872,7 @@ function wireEvents(): void {
   el("preset").addEventListener("change", onPresetChange);
   el("targetLang").addEventListener("change", () => {
     persist();
-    applyDir();
+    applyLang();
   });
   el("baseUrl").addEventListener("change", () => {
     const input = el<HTMLInputElement>("baseUrl");
@@ -876,7 +903,6 @@ async function init(): Promise<void> {
   renderRecent();
   wireEvents();
   await setupDragAndDrop();
-  document.documentElement.lang = languageByCode(settings.targetLang)?.code ?? "en";
   // Auto-probe the configured endpoint so the status dot + model list are ready.
   // The API key is never persisted, so a saved cloud provider starts keyless —
   // don't fire a doomed 401; wait for the key (or an explicit Test connection).

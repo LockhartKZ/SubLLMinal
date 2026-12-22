@@ -74,6 +74,19 @@ export function restoreTags(masked: string, map: string[]): string {
   return masked.replace(tokenRe(), (_whole, n: string) => map[Number(n)] ?? "");
 }
 
+/** Replace `find` in the words of a line, never inside its tags. */
+export function replaceInText(text: string, find: string, by: string): { text: string; count: number } {
+  const { masked, map } = maskTags(text);
+  let count = 0;
+  const parts = masked.split(/(⟦\d+⟧)/).map((part, i) => {
+    if (i % 2) return map[Number(part.slice(1, -1))];
+    const pieces = part.split(find);
+    count += pieces.length - 1;
+    return pieces.join(by);
+  });
+  return { text: parts.join(""), count };
+}
+
 /** Token numbers in the order they appear. */
 export function tokenIds(masked: string): number[] {
   return [...masked.matchAll(tokenRe())].map((m) => Number(m[1]));

@@ -49,6 +49,12 @@ vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({ onDragDropEvent: async (h: any) => void (tauri.drop = h) }),
 }));
 
+// jsdom lays nothing out, so it has no `innerText`.
+Object.defineProperty(HTMLElement.prototype, "innerText", {
+  configurable: true,
+  get(this: HTMLElement) { return this.textContent; },
+});
+
 const html = readFileSync("index.html", "utf8").replace(/<script[\s\S]*?<\/script>/, "");
 let sent: Sent[] = [];
 let undo: (() => void)[] = [];
@@ -87,6 +93,7 @@ async function set(id: string, value: string): Promise<void> {
 async function boot(saved: Record<string, unknown> | null = { model: "m1" }): Promise<void> {
   if (saved) tauri.store.set("app", saved);
   document.documentElement.innerHTML = html;
+  document.documentElement.lang = /<html lang="(\w+)"/.exec(html)![1];
   vi.resetModules();
   tauri.drop = null;
   await import("../src/main");
@@ -100,6 +107,22 @@ async function openFile(content: string, path = "C:/subs/a.srt"): Promise<void> 
   tauri.files.set(path, content);
   await tauri.drop!({ payload: { type: "drop", paths: [path] } });
   await flush();
+}
+const cells = () => [...document.querySelectorAll<HTMLElement>("#previewBody .txt")];
+const originals = () => [...document.querySelectorAll<HTMLElement>("#previewBody .orig")];
+/** Type a new text into a translation cell and leave it. */
+function editCell(i: number, text: string): void {
+  const cell = cells()[i];
+  cell.dispatchEvent(new Event("focus"));
+  cell.textContent = text;
+  cell.dispatchEvent(new Event("input", { bubbles: true }));
+  cell.dispatchEvent(new Event("blur"));
+}
+/** The text saved for each line of an SRT file. */
+async function savedLines(): Promise<string[]> {
+  click("saveBtn");
+  await flush();
+  return tauri.written.at(-1)!.contents.trim().split("\n\n").map((c) => c.split("\n").slice(2).join("\n"));
 }
 const click = (id: string) => el(id).click();
 const toastText = () => el("toast").textContent ?? "";
@@ -256,5 +279,68 @@ describe("switching providers", () => {
     await set("preset", "custom");
     expect(sent.length).toBe(before);
     expect(el("connStatus").textContent).toMatch(/Base URL/);
+  });
+});
+
+describe("right-to-left targets", () => {
+  const [RLE, LRE, PDF] = ["\u202b", "\u202a", "\u202c"];
+  const arabic = async (reply: string) => {
+    await boot({ model: "m1", targetLang: "ar" });
+    serve((url, body) => (url.endsWith("/models") ? models("m1") : translate(body, () => reply)));
+    await openFile(SRT("The queen is on H1 now."));
+    await translateFile();
+  };
+
+  it("finds text next to a Latin word, and keeps the marks after Replace all", async () => {
+    await arabic("الملكة في H1 الآن.");
+    expect(cells()[0].textContent).toBe("الملكة في H1 الآن.");
+    await set("findInput", "في H1");
+    await set("replaceInput", "في H2");
+    click("replaceAllBtn");
+    expect(toastText()).toBe("Replaced 1 occurrence(s).");
+    expect(await savedLines()).toEqual([`${RLE}الملكة في ${LRE}H2${PDF} الآن.${PDF}`]);
+  });
+
+  it("puts the marks on a line edited by hand", async () => {
+    await arabic("نعم.");
+    editCell(0, "H1 مغطى.");
+    expect(await savedLines()).toEqual([`${RLE}${LRE}H1${PDF} مغطى.${PDF}`]);
+  });
+
+  it("does not count a visit to a cell as an edit", async () => {
+    await arabic("الملكة في H1.");
+    const before = await savedLines();
+    editCell(0, cells()[0].textContent!);
+    expect(await savedLines()).toEqual(before);
+  });
+
+  it("keeps the direction of the finished translation when another target is picked", async () => {
+    await arabic("نعم.");
+    expect(cells()[0]).toMatchObject({ dir: "rtl", lang: "ar" });
+    await set("targetLang", "fr");
+    expect(cells()[0]).toMatchObject({ dir: "rtl", lang: "ar" });
+    editCell(0, "لا.");
+    expect(await savedLines()).toEqual([`${RLE}لا.${PDF}`]);
+  });
+
+  it("lets each original line find its own direction, and leaves the page in English", async () => {
+    await arabic("نعم.");
+    expect(originals()[0].dir).toBe("auto");
+    expect(document.documentElement.lang).toBe("en");
+  });
+});
+
+describe("find & replace", () => {
+  it("does not touch formatting tags", async () => {
+    await boot({ model: "m1", targetLang: "fr" });
+    await openFile(SRT("<i>in it</i>"));
+    await translateFile();
+    await set("findInput", "I");
+    await set("replaceInput", "X");
+    click("replaceAllBtn");
+    expect(await savedLines()).toEqual(["<i>XN XT</i>"]);
+    await set("findInput", "i");
+    click("replaceAllBtn");
+    expect(toastText()).toBe("No matches.");
   });
 });

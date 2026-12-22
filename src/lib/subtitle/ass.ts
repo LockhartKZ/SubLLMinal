@@ -1,9 +1,10 @@
-import type { Cue, ParsedSubtitle } from "./types";
+import { splitLines, type Cue, type ParsedSubtitle } from "./types";
 
 /**
  * Advanced SubStation Alpha (.ass/.ssa) parser/serializer.
  *
- * Strategy for byte-exact round-tripping: keep every original line. Only the
+ * Strategy for byte-exact round-tripping: keep every original line and its
+ * line ending. Only the
  * `Text` field of `Dialogue:` lines (inside `[Events]`) becomes a translatable
  * cue. `Comment:` lines, styles, `[Script Info]`, fonts — everything else — is
  * preserved verbatim. The `Text` field is always last and may itself contain
@@ -55,19 +56,13 @@ function splitAtTextField(line: string, textIndex: number): { prefix: string; te
 }
 
 export function parseAss(input: string): ParsedSubtitle {
-  const eol = input.includes("\r\n") ? "\r\n" : "\n";
-  const hasTrailingNewline = /\r?\n$/.test(input);
-
-  const normalized = input.replace(/\r\n/g, "\n");
-  const body = normalized.replace(/\n$/, "");
-  const rawLines = body.length ? body.split("\n") : [];
-
   let section = "";
   let fields = new Map<string, number>();
   let textIndex = 9; // sensible default for V4+ (…, Effect, Text)
   let ordinal = 0;
 
-  const entries: LineEntry[] = rawLines.map((raw) => {
+  const entries: LineEntry[] = splitLines(input).map((raw, i) => {
+    if (i % 2) return { raw }; // a line ending
     const trimmed = raw.trim();
 
     if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
@@ -107,10 +102,7 @@ export function parseAss(input: string): ParsedSubtitle {
     format: "ass",
     cues: entries.filter((e): e is Required<LineEntry> => !!e.cue).map((e) => e.cue),
     serialize(): string {
-      const out = entries
-        .map((e) => (e.cue ? e.prefix! + e.cue.text : e.raw))
-        .join(eol);
-      return out + (hasTrailingNewline ? eol : "");
+      return entries.map((e) => (e.cue ? e.prefix! + e.cue.text : e.raw)).join("");
     },
   };
 }

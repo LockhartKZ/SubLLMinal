@@ -53,6 +53,8 @@ export class LlmError extends Error {
     message: string,
     readonly kind: "network" | "timeout" | "aborted" | "http" | "bad_response",
     readonly status?: number,
+    /** How long the server asked us to wait (`Retry-After`). */
+    readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "LlmError";
@@ -60,8 +62,8 @@ export class LlmError extends Error {
 }
 
 /**
- * Errors worth retrying automatically: network blips, timeouts, rate limits
- * (429) and server errors (5xx). Auth/4xx errors and cancellations are not —
+ * Errors worth retrying automatically: network blips, timeouts (also 408), rate
+ * limits (429) and server errors (5xx). Auth/4xx errors and cancellations are not —
  * retrying those just repeats the same failure.
  */
 export function isTransientLlmError(err: unknown): boolean {
@@ -69,7 +71,7 @@ export function isTransientLlmError(err: unknown): boolean {
     err instanceof LlmError &&
     (err.kind === "network" ||
       err.kind === "timeout" ||
-      (err.kind === "http" && (err.status === 429 || (err.status ?? 0) >= 500)))
+      (err.kind === "http" && (err.status === 408 || err.status === 429 || (err.status ?? 0) >= 500)))
   );
 }
 
@@ -144,6 +146,7 @@ export class LlmClient implements ChatBackend {
         `Server returned ${res.status} ${res.statusText}${detail ? `: ${detail}` : ""}`,
         "http",
         res.status,
+        parseRetryAfter(res.headers.get("retry-after")),
       );
     }
     return text;
@@ -187,11 +190,27 @@ export class LlmClient implements ChatBackend {
     } catch {
       throw new LlmError("Response was not valid JSON", "bad_response");
     }
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== "string") {
-      throw new LlmError("Response had no message content", "bad_response");
+    throwProviderError(data);
+    const choice = data?.choices?.[0];
+    const content = joinContent(choice?.message?.content);
+    if (content === null) {
+      const why = choice?.message?.refusal ?? choice?.finish_reason;
+      throw new LlmError(`The model returned no text${why ? ` (${why})` : ""}`, "bad_response");
     }
-    return content;
+    if (choice.finish_reason !== "length") return content;
+
+    // Cut off at the token limit: the last translation is incomplete. It starts
+    // at the last [[id]] line, and the engine asks again for the ids it misses.
+    const lines = content.split("\n");
+    let last = lines.length - 1;
+    while (last > 0 && !lines[last].includes("[[")) last--;
+    if (last === 0) {
+      throw new LlmError(
+        "The reply was cut off at the model's output limit. Use fewer lines per batch, turn reasoning off, or raise the limit on the server.",
+        "bad_response",
+      );
+    }
+    return lines.slice(0, last).join("\n");
   }
 
   /** List model ids exposed by the endpoint (`GET /models`). */
@@ -216,4 +235,30 @@ export class LlmClient implements ChatBackend {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
+}
+
+/** Some providers (OpenRouter) report errors inside a 200 reply. */
+function throwProviderError(data: any): void {
+  if (!data?.error) return;
+  const { error } = data;
+  const status = Number(error.code ?? error.status);
+  throw new LlmError(
+    `The provider reported: ${error.message ?? (typeof error === "string" ? error : JSON.stringify(error))}`,
+    "http",
+    Number.isInteger(status) ? status : undefined,
+  );
+}
+
+/** Text of a reply; reasoning models may send a list of parts. Null if there is none. */
+function joinContent(content: unknown): string | null {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  return content.map((part) => (part?.type === "text" ? String(part.text ?? "") : "")).join("");
+}
+
+/** `Retry-After` is a number of seconds or a date. */
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const ms = /^\s*\d/.test(value) ? parseFloat(value) * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : undefined;
 }

@@ -130,10 +130,17 @@ export async function translateCues(params: TranslateParams): Promise<void> {
         return await backend.chat(messages, params.signal);
       } catch (err) {
         ensureNotAborted();
-        if (attempt >= TRANSIENT_RETRIES || !isTransientLlmError(err) || (isTimeout(err) && lines > 1)) {
+        const { status, retryAfterMs } = err as LlmError;
+        const wait = retryAfterMs ?? retryDelayMs * 2 ** attempt;
+        if (
+          attempt >= (status === 429 ? RATE_LIMIT_RETRIES : TRANSIENT_RETRIES) ||
+          !isTransientLlmError(err) ||
+          (isTimeout(err) && lines > 1) ||
+          wait > MAX_WAIT_MS
+        ) {
           throw err;
         }
-        await pause(retryDelayMs * 2 ** attempt);
+        await pause(wait);
         ensureNotAborted();
       }
     }
@@ -253,8 +260,12 @@ export async function translateCues(params: TranslateParams): Promise<void> {
   }
 }
 
-/** Attempts beyond the first for a transient (network/timeout/429/5xx) error. */
+/** Attempts beyond the first for a transient (network/timeout/5xx) error. */
 const TRANSIENT_RETRIES = 2;
+/** Rate limits usually reset within a minute: 1+2+4+8+16+32 s covers that. */
+const RATE_LIMIT_RETRIES = 6;
+/** A server that asks for more than this has run out of quota, not of breath. */
+const MAX_WAIT_MS = 120_000;
 
 const isTimeout = (err: unknown) => err instanceof LlmError && err.kind === "timeout";
 

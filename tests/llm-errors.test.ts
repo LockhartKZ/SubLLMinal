@@ -107,3 +107,36 @@ describe("fields some models reject", () => {
     expect(calls).toBe(1);
   });
 });
+
+describe("replies that are not plain text", () => {
+  it("shows the provider's own error from a 200 reply, and retries a rate limit", async () => {
+    const { err } = await ask(client(() => ok({ error: { code: 429, message: "Slow down" } })));
+    expect(err?.message).toContain("Slow down");
+    expect(err?.status).toBe(429);
+    expect(isTransientLlmError(err)).toBe(true);
+  });
+
+  it("joins list-style content and ignores the thinking parts", async () => {
+    const content = [{ type: "thinking", thinking: [] }, { type: "text", text: "[[0]] Bon" }, { type: "text", text: "jour" }];
+    expect((await ask(client(() => reply(content)))).text).toBe("[[0]] Bonjour");
+  });
+
+  it("names the reason when there is no content", async () => {
+    expect((await ask(client(() => reply(null, "content_filter")))).err?.message).toContain("content_filter");
+    const refusal = ok({ choices: [{ message: { content: null, refusal: "I can't help" }, finish_reason: "stop" }] });
+    expect((await ask(client(() => refusal))).err?.message).toContain("I can't help");
+  });
+
+  it("drops the unfinished last line, wrapped or not, when the reply hits the token limit", async () => {
+    expect((await ask(client(() => reply("[[0]] Un\n[[1]] De", "length")))).text).toBe("[[0]] Un");
+    expect((await ask(client(() => reply("[[0]] Un\n[[1]] De\nux et", "length")))).text).toBe("[[0]] Un");
+    const { err } = await ask(client(() => reply("[[0]] Je n'aurais jamais pen", "length")));
+    expect(err?.message).toMatch(/output limit/i);
+  });
+
+  it("retries 408 and carries Retry-After", async () => {
+    const { err } = await ask(client(() => ok("busy", { status: 408, headers: { "Retry-After": "7" } })));
+    expect(isTransientLlmError(err)).toBe(true);
+    expect(err?.retryAfterMs).toBe(7000);
+  });
+});

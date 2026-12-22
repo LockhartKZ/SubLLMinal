@@ -56,3 +56,36 @@ describe("cancel", () => {
     await expect(run({ cues: cuesOf(1), backend, signal: ac.signal })).rejects.toThrow(/cancel/i);
   });
 });
+
+describe("rate limits", () => {
+  const limited = (times: number, retryAfterMs?: number) => {
+    const at: number[] = [];
+    const backend: ChatBackend = {
+      async chat(messages) {
+        at.push(Date.now());
+        if (at.length <= times) throw new LlmError("slow down", "http", 429, retryAfterMs);
+        return answer(idsIn(messages));
+      },
+    };
+    return { at, backend };
+  };
+
+  it("keeps trying longer than for other errors", async () => {
+    const cues = cuesOf(1);
+    const { backend } = limited(5);
+    await run({ cues, backend });
+    expect(cues[0].text).toBe("T0");
+  });
+
+  it("waits as long as the server asks", async () => {
+    const { at, backend } = limited(1, 60);
+    await run({ cues: cuesOf(1), backend });
+    expect(at[1] - at[0]).toBeGreaterThanOrEqual(55);
+  });
+
+  it("gives up at once when asked to wait for hours", async () => {
+    const { at, backend } = limited(9, 3_600_000);
+    await expect(run({ cues: cuesOf(1), backend })).rejects.toThrow("slow down");
+    expect(at.length).toBe(1);
+  });
+});

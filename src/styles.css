@@ -191,6 +191,7 @@ input, select {
 .findbar button { white-space: nowrap; }
 
 .toast {
+  display: flex; align-items: center; gap: 10px;
   position: fixed;
   left: 50%;
   bottom: 18px;
@@ -202,4 +203,5 @@ input, select {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
   max-width: 80vw;
 }
-.toast.error { background: var(--err); color: #fff; }
+.toast.error { background: #b91c1c; color: #fff; }
+.toast button { padding: 0 6px; border: 0; background: none; color: inherit; font-size: 16px; }

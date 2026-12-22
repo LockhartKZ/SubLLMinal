@@ -129,7 +129,7 @@ async function savedLines(): Promise<string[]> {
   return tauri.written.at(-1)!.contents.trim().split("\n\n").map((c) => c.split("\n").slice(2).join("\n"));
 }
 const click = (id: string) => el(id).click();
-const toastText = () => el("toast").textContent ?? "";
+const toastText = () => el("toastText").textContent ?? "";
 /** Click Translate and wait for the run to end. */
 async function translateFile(): Promise<void> {
   click("translateBtn");
@@ -314,6 +314,113 @@ const failingFrom = (n: number, status: number): Handler => (url, body) => {
   return chats().length >= n ? json({ error: { message: "nope" } }, { status }) : translate(body, (s) => s.toUpperCase());
 };
 const fr = { model: "m1", targetLang: "fr" };
+
+describe("model name", () => {
+  const status = () => el("connStatus").textContent;
+
+  it("is never replaced, and a name the server does not list is pointed out", async () => {
+    serve(() => models("embedding-1", "models/gemini-9", "llama:latest"));
+    await boot({ model: "my-tune" });
+    expect(el("model").value).toBe("my-tune");
+    expect(status()).toBe('Connected — 3 model(s). "my-tune" is not in the server\'s list');
+    await set("model", "gemini-9");
+    click("testBtn");
+    await flush();
+    expect(status()).toBe("Connected — 3 model(s)");
+  });
+
+  it("is picked when empty, but not one that cannot chat", async () => {
+    serve(() => models("text-embedding-3", "whisper-1", "chatty"));
+    await boot({ model: "" });
+    expect(el("model").value).toBe("chatty");
+    serve(() => models("text-embedding-3"));
+    await boot({ model: "" });
+    expect(el("model").value).toBe("");
+  });
+
+  it("does not come from the server the user has just left", async () => {
+    const waiting: (() => void)[] = [];
+    serve((url) =>
+      url.includes(":1234") ? new Promise((r) => waiting.push(() => r(models("old", "older")))) : models("new"),
+    );
+    await boot({ model: "" });
+    await set("preset", "ollama");
+    expect(el("model").value).toBe("new");
+    waiting.forEach((answer) => answer());
+    await flush();
+    expect(status()).toBe("Connected — 1 model(s)");
+    await set("model", "");
+    await set("preset", "openai"); // waits for a key, so it sends nothing itself
+    expect(el("model").value).toBe("");
+  });
+});
+
+describe("option fields", () => {
+  it.each([
+    ["batchSize", "99999", "100"],
+    ["batchSize", "0", "1"],
+    ["batchSize", "2.6", "3"],
+    ["batchSize", "", "10"],
+    ["contextLines", "-3", "0"],
+    ["parallelRequests", "500", "8"],
+    ["temperature", "5", "2"],
+    ["temperature", "0.35", "0.35"],
+    ["temperature", "", ""],
+    ["timeoutSec", "1", "5"],
+  ])("%s %j becomes %j", async (id, typed, used) => {
+    await boot(fr);
+    await set(id, typed);
+    expect(el(id).value).toBe(used);
+    expect((tauri.store.get("app") as any)[id]).toBe(used === "" ? null : Number(used));
+  });
+
+  it("saves notes and glossary while typing, and counts the terms", async () => {
+    await boot(fr);
+    el("glossary").value = "king -> roi\nqueen\treine\nnonsense\n# note";
+    el("glossary").dispatchEvent(new Event("input"));
+    expect(el("glossaryInfo").textContent).toBe('2 term(s), 1 line(s) ignored: write "term = translation"');
+    await vi.waitFor(() => expect((tauri.store.get("app") as any).glossary).toContain("queen"));
+  });
+});
+
+describe("messages and shortcuts", () => {
+  it("keeps an error until it is dismissed", async () => {
+    await boot(fr);
+    vi.useFakeTimers();
+    try {
+      click("translateBtn"); // disabled: nothing happens
+      press({ key: "s", ctrlKey: true });
+      await tauri.drop!({ payload: { type: "drop", paths: ["C:/a.txt"] } });
+      expect(toastText()).toContain("Unsupported file");
+      vi.advanceTimersByTime(60_000);
+      expect(el("toast").hidden).toBe(false);
+      expect(el("toast").getAttribute("role")).toBe("alert");
+      click("toastClose");
+      expect(el("toast").hidden).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says why a dropped file could not be opened", async () => {
+    await boot(fr);
+    await tauri.drop!({ payload: { type: "drop", paths: ["C:/gone.srt"] } });
+    expect(toastText()).toBe("Open failed: Could not read C:/gone.srt");
+  });
+
+  it("works on a Russian or Arabic keyboard, and goes by the letter on Dvorak", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello"));
+    await translateFile();
+    press({ key: "ы", code: "KeyS", ctrlKey: true });
+    await flush();
+    expect(tauri.saveDialog.length).toBe(1);
+    press({ key: "o", code: "KeyS", ctrlKey: true });
+    press({ key: "س", code: "KeyS", ctrlKey: true, altKey: true });
+    await flush();
+    expect(tauri.saveDialog.length).toBe(1);
+  });
+});
 
 describe("editing a line", () => {
   it("a visit to a cell changes nothing", async () => {

@@ -53,3 +53,16 @@ export function moveHighlight(count: number, current: number, delta: number): nu
   const base = current < 0 ? (delta > 0 ? -1 : 0) : current;
   return (base + delta + count) % count;
 }
+
+/** Models that cannot translate, told by their name. */
+const NOT_CHAT = /embed|rerank|moderation|whisper|transcri|tts|speech|dall-e|image|bge-|minilm/i;
+
+/** The model to pick when the user has not chosen one; "" when none can chat. */
+export function pickChatModel(models: string[]): string {
+  return models.find((m) => !NOT_CHAT.test(m)) ?? "";
+}
+
+/** Whether the server lists `model`, also as `models/<name>` or `<name>:latest`. */
+export function isListed(models: string[], model: string): boolean {
+  return models.some((m) => m === model || m.endsWith(`/${model}`) || m === `${model}:latest`);
+}

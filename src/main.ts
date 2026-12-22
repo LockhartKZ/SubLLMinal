@@ -18,7 +18,7 @@ import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
 import { BIDI_CONTROLS, isDrawingOrKaraoke, isTranslatable, replaceInText } from "./lib/subtitle/tags";
 import { fixRtlText } from "./lib/translate/bidi";
 import { translateCues, type TranslateResult } from "./lib/translate/engine";
-import { parseGlossary } from "./lib/translate/glossary";
+import { describeGlossary, parseGlossary } from "./lib/translate/glossary";
 import { TONE_OPTIONS } from "./lib/translate/tone";
 import { assessReadability, DEFAULT_LIMITS } from "./lib/subtitle/readability";
 import {
@@ -35,10 +35,12 @@ import {
   revealInFolder,
   type LoadedFile,
 } from "./lib/io/files";
-import { loadSettings, saveSettings, type AppSettings } from "./lib/settings";
+import { DEFAULT_SETTINGS, loadSettings, saveSettings, type AppSettings } from "./lib/settings";
 import {
   filterModels,
+  isListed,
   moveHighlight,
+  pickChatModel,
   shouldDiscoverModels,
   visibleOptions,
 } from "./lib/ui/modelPicker";
@@ -99,11 +101,13 @@ function isAbort(err: unknown): boolean {
 let toastTimer: number | undefined;
 function toast(text: string, error = false): void {
   const t = el("toast");
-  t.textContent = text;
+  el("toastText").textContent = text;
   t.classList.toggle("error", error);
+  t.setAttribute("role", error ? "alert" : "status");
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (t.hidden = true), 4000);
+  // An error stays until it is dismissed or another message takes its place.
+  if (!error) toastTimer = window.setTimeout(() => (t.hidden = true), 4000);
 }
 
 function fmtDuration(seconds: number): string {
@@ -169,17 +173,21 @@ function fillModels(models: string[]): void {
   modelOptions = filterModels(models, ""); // dedupe, keep order
   const input = modelInput();
   // Auto-pick only into an empty field: a typed or remembered model stays.
-  if (modelOptions.length > 0 && !input.value) {
-    input.value = modelOptions[0];
-    settings.model = modelOptions[0];
+  if (!input.value) {
+    settings.model = input.value = pickChatModel(modelOptions);
     void saveSettings(settings);
   }
   if (modelMenuOpen()) renderModelMenu();
 }
 
+/** Number of the latest model-list request. The answer to an older one is about
+ *  a server the user has left, and is ignored. */
+let probe = 0;
+
 /** Drop the discovered model list — e.g. when switching providers or when a
  *  probe fails, so one endpoint's models never linger under another. */
 function clearModels(): void {
+  probe++;
   modelOptions = [];
   modelHighlight = -1;
   if (modelMenuOpen()) renderModelMenu();
@@ -329,16 +337,25 @@ function applySettings(s: AppSettings): void {
   el<HTMLInputElement>("reasoning").checked = s.reasoning;
   const preset = ENDPOINT_PRESETS.find((p) => p.id === s.presetId);
   el("presetHint").textContent = preset?.hint ?? "";
+  showGlossaryInfo();
+}
+
+function showGlossaryInfo(): void {
+  el("glossaryInfo").textContent = describeGlossary(el<HTMLTextAreaElement>("glossary").value);
 }
 
 /** Read the form fields (everything except programmatic state like recentFiles). */
 function gatherSettings(): Omit<AppSettings, "recentFiles" | "endpoints"> {
-  const int = (id: string, def: number) => {
-    const n = parseInt(el<HTMLInputElement>(id).value, 10);
-    return Number.isFinite(n) ? n : def;
+  /** The number in a field, kept within the field's own limits. */
+  const num = <T extends number | null>(id: string, empty: T): number | T => {
+    const input = el<HTMLInputElement>(id);
+    const typed = parseFloat(input.value);
+    const whole = input.step ? typed : Math.round(typed);
+    const n = Number.isFinite(typed) ? Math.min(Number(input.max), Math.max(Number(input.min), whole)) : empty;
+    input.value = String(n ?? ""); // show what is used
+    return n;
   };
   const baseUrl = el<HTMLInputElement>("baseUrl").value.trim();
-  const temperature = parseFloat(el<HTMLInputElement>("temperature").value);
   return {
     presetId: el<HTMLSelectElement>("preset").value,
     baseUrl: normalizeBaseUrl(baseUrl) ?? baseUrl,
@@ -346,11 +363,11 @@ function gatherSettings(): Omit<AppSettings, "recentFiles" | "endpoints"> {
     apiKey: el<HTMLInputElement>("apiKey").value,
     sourceLang: el<HTMLSelectElement>("sourceLang").value,
     targetLang: el<HTMLSelectElement>("targetLang").value,
-    batchSize: int("batchSize", 10),
-    contextLines: int("contextLines", 6),
-    parallelRequests: Math.max(1, int("parallelRequests", 1)),
-    temperature: Number.isFinite(temperature) ? temperature : null,
-    timeoutSec: int("timeoutSec", 0) || null,
+    batchSize: num("batchSize", DEFAULT_SETTINGS.batchSize),
+    contextLines: num("contextLines", DEFAULT_SETTINGS.contextLines),
+    parallelRequests: num("parallelRequests", DEFAULT_SETTINGS.parallelRequests),
+    temperature: num("temperature", null),
+    timeoutSec: num("timeoutSec", null),
     contextNote: el<HTMLTextAreaElement>("contextNote").value,
     glossary: el<HTMLTextAreaElement>("glossary").value,
     tone: el<HTMLSelectElement>("tone").value,
@@ -673,16 +690,21 @@ function setConn(state: "unknown" | "ok" | "fail", text: string): void {
 async function testConnection(): Promise<void> {
   persist();
   setConn("unknown", "Testing…");
+  const mine = ++probe;
   try {
     const res = await new LlmClient(currentConfig(), transport).testConnection();
+    if (mine !== probe) return;
     if (res.ok) {
-      setConn("ok", `Connected — ${res.models?.length ?? 0} model(s)`);
-      fillModels(res.models ?? []);
+      const models = res.models ?? [];
+      fillModels(models);
+      const unlisted = settings.model && !isListed(models, settings.model);
+      setConn("ok", `Connected — ${models.length} model(s)${unlisted ? `. "${settings.model}" is not in the server's list` : ""}`);
     } else {
       setConn("fail", `Not connected: ${res.error}`);
       clearModels(); // never keep a previous endpoint's models on a failed probe
     }
   } catch (err) {
+    if (mine !== probe) return;
     setConn("fail", `Not connected: ${msg(err)}`);
     clearModels();
   }
@@ -690,10 +712,12 @@ async function testConnection(): Promise<void> {
 
 async function refreshModels(): Promise<void> {
   persist();
+  const mine = ++probe;
   try {
-    fillModels(await new LlmClient(currentConfig(), transport).listModels());
+    const models = await new LlmClient(currentConfig(), transport).listModels();
+    if (mine === probe) fillModels(models);
   } catch (err) {
-    toast(`Could not list models: ${msg(err)}`, true);
+    if (mine === probe) toast(`Could not list models: ${msg(err)}`, true);
   }
 }
 
@@ -907,9 +931,13 @@ async function setupDragAndDrop(): Promise<void> {
         dz.classList.remove("hover");
         const path = p.paths[0];
         if (!path) return;
-        const file = await loadPath(path);
-        if (file) handleLoaded(file);
-        else toast("Unsupported file — use .srt or .ass.", true);
+        try {
+          const file = await loadPath(path);
+          if (file) handleLoaded(file);
+          else toast("Unsupported file — use .srt, .ass or .ssa.", true);
+        } catch (err) {
+          toast(`Open failed: ${msg(err)}`, true);
+        }
       } else if (p.type === "over" || p.type === "enter") {
         dz.classList.add("hover");
       } else {
@@ -987,6 +1015,17 @@ function wireEvents(): void {
   for (const id of ["sourceLang", "model", "batchSize", "contextLines", "parallelRequests", "temperature", "timeoutSec", "contextNote", "glossary", "tone", "refine", "reasoning"]) {
     el(id).addEventListener("change", persist);
   }
+  // Also while typing: closing the window does not send "change".
+  let typing: number | undefined;
+  for (const id of ["contextNote", "glossary"] as const) {
+    el<HTMLTextAreaElement>(id).addEventListener("input", () => {
+      settings[id] = el<HTMLTextAreaElement>(id).value;
+      showGlossaryInfo();
+      clearTimeout(typing);
+      typing = window.setTimeout(() => void saveSettings(settings), 400);
+    });
+  }
+  btn("toastClose").addEventListener("click", () => (el("toast").hidden = true));
   setupModelDropdown();
   setupShortcuts();
   setupReloadGuard();

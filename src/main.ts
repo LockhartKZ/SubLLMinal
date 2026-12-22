@@ -1,4 +1,5 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { message } from "@tauri-apps/plugin-dialog";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 
 import { parseSubtitle, type ParsedSubtitle } from "./lib/subtitle";
@@ -14,9 +15,9 @@ import {
   type LlmConfig,
 } from "./lib/llm/client";
 import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
-import { BIDI_CONTROLS, isDrawingOrKaraoke, replaceInText } from "./lib/subtitle/tags";
+import { BIDI_CONTROLS, isDrawingOrKaraoke, isTranslatable, replaceInText } from "./lib/subtitle/tags";
 import { fixRtlText } from "./lib/translate/bidi";
-import { translateCues } from "./lib/translate/engine";
+import { translateCues, type TranslateResult } from "./lib/translate/engine";
 import { parseGlossary } from "./lib/translate/glossary";
 import { TONE_OPTIONS } from "./lib/translate/tone";
 import { assessReadability, DEFAULT_LIMITS } from "./lib/subtitle/readability";
@@ -51,7 +52,10 @@ const transport: FetchLike = (input, init) =>
 let settings: AppSettings;
 let loaded: LoadedFile | null = null;
 let parsed: ParsedSubtitle | null = null;
+/** Set while a run is active: only one at a time, and no other file meanwhile. */
 let abort: AbortController | null = null;
+/** Whether the translation has changed since it was last saved. */
+let unsaved = false;
 let lastSavedPath: string | null = null;
 let translateStart = 0;
 /** Language of the last run on this file; null before the first one. */
@@ -422,6 +426,12 @@ function renderRecent(): void {
   sel.hidden = false;
 }
 
+/** Tell the user when a file cannot be opened now. */
+function isBusy(): boolean {
+  if (abort) toast("A translation is running. Cancel it first.", true);
+  return abort !== null;
+}
+
 async function openRecent(): Promise<void> {
   const sel = el<HTMLSelectElement>("recentFiles");
   const path = sel.value;
@@ -439,6 +449,7 @@ async function openRecent(): Promise<void> {
 // ---- file handling & preview ------------------------------------------------
 
 function handleLoaded(file: LoadedFile): void {
+  if (isBusy()) return;
   loaded = file;
   parsed = parseSubtitle(file.content, file.format);
   runLang = null;
@@ -446,12 +457,13 @@ function handleLoaded(file: LoadedFile): void {
   el("fileInfo").textContent =
     `${file.name} — ${parsed.cues.length} line(s) · ${file.format.toUpperCase()}` +
     (skipped ? ` · ${skipped} drawing or karaoke line(s) stay as they are` : "");
-  renderPreview(parsed);
-  btn("translateBtn").disabled = parsed.cues.length === 0;
-  btn("saveBtn").disabled = true;
-  btn("openFolderBtn").disabled = true;
-  el("findReplace").hidden = parsed.cues.length === 0;
   lastSavedPath = null;
+  unsaved = false;
+  renderPreview(parsed);
+  el("progressWrap").hidden = true;
+  el("progressBar").style.width = "0";
+  el("progressText").textContent = "";
+  updateControls();
   addRecent(file.path);
 }
 
@@ -460,8 +472,19 @@ function outputLang(): string {
   return runLang ?? settings.targetLang;
 }
 
+/** Lines that have a translation, from the model or the user. */
+function isFinished(cue: Cue): boolean {
+  return cue.status === "done" || cue.status === "edited";
+}
+
+/** Still to be translated. Its text is the source, so the cell stays empty. */
+function isPending(cue: Cue): boolean {
+  return !isFinished(cue) && isTranslatable(cue.source ?? cue.text);
+}
+
 /** What a cell shows: direction marks are for players, the cell has `dir`. */
 function shownText(cue: Cue): string {
+  if (isPending(cue)) return "";
   return isRtl(outputLang()) ? cue.text.replace(BIDI_CONTROLS, "") : cue.text;
 }
 
@@ -470,11 +493,8 @@ function setUserText(cue: Cue, text: string): void {
   cue.text = isRtl(outputLang()) ? fixRtlText(text) : text;
   cue.status = "edited";
   cue.flag = undefined;
-  markEdited();
-}
-
-function markEdited(): void {
-  if (parsed) btn("saveBtn").disabled = false;
+  unsaved = true;
+  updateControls();
 }
 
 function renderPreview(p: ParsedSubtitle): void {
@@ -496,18 +516,19 @@ function renderPreview(p: ParsedSubtitle): void {
     trans.className = "cell trans";
     const txt = document.createElement("div");
     txt.className = "txt";
-    txt.contentEditable = "plaintext-only"; // no pasted formatting
-    txt.addEventListener("blur", () => {
-      const edited = txt.innerText.replace(/\n+$/, "");
-      if (edited !== shownText(cue)) setUserText(cue, edited);
-      updateBadge(cue); // edit may have changed reading speed / length
+    // On every change, not on blur: Ctrl+S must save what is on screen, and a
+    // visit to a cell is not an edit.
+    txt.addEventListener("input", () => {
+      setUserText(cue, txt.innerText.replace(/\n+$/, ""));
+      txt.classList.remove("pending");
     });
+    txt.addEventListener("blur", () => updateBadge(cue)); // reading speed / length
     const retrans = document.createElement("button");
     retrans.className = "retrans";
     retrans.type = "button";
     retrans.textContent = "↻";
     retrans.title = "Retranslate this line";
-    retrans.addEventListener("click", () => void retranslateOne(cue, txt, retrans));
+    retrans.addEventListener("click", () => void retranslateOne(cue));
 
     const badge = document.createElement("span");
     badge.className = "cps-badge";
@@ -521,17 +542,18 @@ function renderPreview(p: ParsedSubtitle): void {
   }
   body.append(frag);
   applyLang();
+  refreshTranslationCells();
 }
 
 /**
  * Show/refresh the warning badge for one cue: the engine's flag and the reading
  * speed. Advisory only — never blocks Save. Measures the current
- * (translated/edited) `cue.text`; an empty cell or a comfortable line shows nothing.
+ * (translated/edited) `cue.text`; an unfinished or comfortable line shows nothing.
  */
 function updateBadge(cue: Cue): void {
   const badge = transBadges.get(cue.id);
   if (!badge) return;
-  const r = assessReadability(cue);
+  const r = assessReadability(isFinished(cue) ? cue : { ...cue, text: "" });
   const labels: string[] = [];
   const tips: string[] = [];
   if (cue.flag) {
@@ -569,8 +591,9 @@ function refreshTranslationCells(): void {
   for (const cue of parsed.cues) {
     const cell = transCells.get(cue.id);
     const text = shownText(cue);
-    if (cell && cell !== document.activeElement && cell.textContent !== text) {
-      cell.textContent = text;
+    if (cell) {
+      if (cell.textContent !== text) cell.textContent = text;
+      cell.classList.toggle("pending", isPending(cue));
     }
     updateBadge(cue);
   }
@@ -590,18 +613,46 @@ function queueRefreshTranslationCells(): void {
 
 // ---- actions ----------------------------------------------------------------
 
-function setBusy(busy: boolean): void {
-  btn("translateBtn").disabled = busy || !parsed;
+/** Enable what makes sense now: nothing but Cancel changes the file during a run. */
+function updateControls(): void {
+  const busy = abort !== null;
+  const cues = parsed?.cues ?? [];
+  const hasOutput = cues.some(isFinished);
+  btn("translateBtn").disabled = busy || cues.length === 0;
   btn("cancelBtn").disabled = !busy;
   btn("browseBtn").disabled = busy;
+  el<HTMLSelectElement>("recentFiles").disabled = busy;
+  btn("saveBtn").disabled = !hasOutput;
+  btn("openFolderBtn").disabled = !lastSavedPath;
+  el("findReplace").hidden = !hasOutput;
   btn("replaceAllBtn").disabled = busy;
-  if (busy) el("progressWrap").hidden = false;
+}
+
+/** Start a run, or return null when one is active. End it with `endRun`. */
+function startRun(): AbortController | null {
+  if (abort) return null;
+  abort = new AbortController();
+  setCellsLocked(true);
+  updateControls();
+  return abort;
+}
+
+function endRun(): void {
+  abort = null;
+  if (!parsed?.cues.some(isFinished)) runLang = null;
+  setCellsLocked(false);
+  refreshTranslationCells();
+  updateControls();
+}
+
+function setCellsLocked(locked: boolean): void {
   const body = el("previewBody");
-  body.querySelectorAll<HTMLButtonElement>(".retrans").forEach((b) => (b.disabled = busy));
-  body.querySelectorAll<HTMLElement>(".txt").forEach((t) => (t.contentEditable = busy ? "false" : "plaintext-only"));
+  body.querySelectorAll<HTMLButtonElement>(".retrans").forEach((b) => (b.disabled = locked));
+  body.querySelectorAll<HTMLElement>(".txt").forEach((t) => (t.contentEditable = locked ? "false" : "plaintext-only"));
 }
 
 async function browse(): Promise<void> {
+  if (isBusy()) return;
   try {
     const file = await openSubtitle();
     if (file) handleLoaded(file);
@@ -646,103 +697,131 @@ async function refreshModels(): Promise<void> {
   }
 }
 
-async function translate(): Promise<void> {
-  if (!parsed) return;
-  persist();
-  if (!settings.baseUrl) return toast("Set a base URL in Model & connection.", true);
-  if (!normalizeBaseUrl(settings.baseUrl)) return toast(INVALID_BASE_URL, true);
+/** Check that there is an address and a model, or tell the user what is missing. */
+async function isReadyToTranslate(): Promise<boolean> {
+  const missing = (text: string) => (toast(text, true), false);
+  if (!settings.baseUrl) return missing("Set a base URL in Model & connection.");
+  if (!normalizeBaseUrl(settings.baseUrl)) return missing(INVALID_BASE_URL);
   if (!settings.model) {
     // Many local servers (e.g. llama.cpp) load a single model — auto-pick it.
     try {
-      const models = await new LlmClient(currentConfig(), transport).listModels();
-      if (models.length) {
-        settings.model = models[0];
-        el<HTMLInputElement>("model").value = models[0];
-        void saveSettings(settings);
-      }
+      fillModels(await new LlmClient(currentConfig(), transport).listModels());
     } catch {
       /* fall through to the message below */
     }
   }
-  if (!settings.model) {
-    return toast("No model — start your local server, then click Test connection.", true);
-  }
+  return !!settings.model || missing("No model — start your local server, then click Test connection.");
+}
 
-  setBusy(true);
-  runLang = settings.targetLang;
-  applyLang();
-  abort = new AbortController();
-  translateStart = Date.now();
+/** Translate these lines of the open file into `outputLang()`. */
+function translateLines(
+  file: ParsedSubtitle,
+  only: ReadonlySet<Cue>,
+  signal: AbortSignal,
+  onProgress?: (done: number, total: number) => void,
+): Promise<TranslateResult> {
+  return translateCues({
+    cues: file.cues,
+    only,
+    backend: new LlmClient(currentConfig(), transport),
+    sourceName: promptName(settings.sourceLang),
+    targetName: promptName(outputLang()),
+    batchSize: settings.batchSize,
+    contextLines: settings.contextLines,
+    concurrency: settings.parallelRequests,
+    contextNote: settings.contextNote,
+    glossary: parseGlossary(settings.glossary),
+    tone: settings.tone,
+    refine: settings.refine,
+    rtl: isRtl(outputLang()),
+    maxRetries: 2,
+    signal,
+    onProgress,
+  });
+}
+
+/**
+ * Which lines to translate, asking first when that would replace finished ones.
+ * Null when the user cancels.
+ */
+async function chooseLines(all: Cue[]): Promise<Cue[] | null> {
+  const left = all.filter(isPending);
+  const finished = all.length - left.length;
+  if (finished === 0) return all;
+  const [redo, rest, cancel] = ["Redo everything", "Only what is left", "Cancel"];
+  const from = promptName(outputLang());
+  const to = promptName(settings.targetLang);
+  if (from !== to || left.length === 0) {
+    const text = `${finished} line(s) are already translated into ${from}. Translate the whole file again into ${to}? This replaces them, including your edits.`;
+    return (await message(text, { kind: "warning", buttons: { ok: redo, cancel } })) === redo ? all : null;
+  }
+  const text = `${finished} of ${all.length} lines are already translated. Redoing everything replaces them, including your edits.`;
+  const answer = await message(text, { buttons: { yes: rest, no: redo, cancel } });
+  return answer === rest ? left : answer === redo ? all : null;
+}
+
+async function translate(): Promise<void> {
+  if (!parsed) return;
+  const file = parsed;
+  const run = startRun();
+  if (!run) return;
+  persist();
+  const all = file.cues.filter((c) => isTranslatable(c.source ?? c.text));
+  const before = { lang: runLang, cues: all.map((c) => ({ ...c })) };
+  const count = () => `${all.filter(isFinished).length} of ${all.length} lines translated`;
   try {
-    const { failed, unrefined, error } = await translateCues({
-      cues: parsed.cues,
-      backend: new LlmClient(currentConfig(), transport),
-      sourceName: promptName(settings.sourceLang),
-      targetName: promptName(settings.targetLang),
-      batchSize: settings.batchSize,
-      contextLines: settings.contextLines,
-      concurrency: settings.parallelRequests,
-      contextNote: settings.contextNote,
-      glossary: parseGlossary(settings.glossary),
-      tone: settings.tone,
-      refine: settings.refine,
-      rtl: isRtl(settings.targetLang),
-      maxRetries: 2,
-      signal: abort.signal,
-      onProgress: updateProgress,
-    });
-    refreshTranslationCells();
-    const notes = [];
-    if (failed) notes.push(`${failed} line(s) could not be translated`);
-    if (unrefined) notes.push(`${unrefined} line(s) kept the first draft, not refined`);
+    if (all.length === 0) return toast("There is nothing to translate in this file.", true);
+    if (!(await isReadyToTranslate())) return;
+    const lines = await chooseLines(all);
+    if (!lines) return;
+    if (outputLang() !== settings.targetLang) {
+      // Lines in the old language must not be mixed into the new translation.
+      for (const cue of all) Object.assign(cue, { text: cue.source, status: undefined, flag: undefined });
+    }
+    runLang = settings.targetLang;
+    applyLang();
+    el("progressWrap").hidden = false;
+    translateStart = Date.now();
+    const { failed, unrefined, error } = await translateLines(file, new Set(lines), run.signal, updateProgress);
+    const notes = [count()];
+    if (failed) notes.push(`${failed} failed`);
+    if (unrefined) notes.push(`${unrefined} kept the first draft, not refined`);
     if (error) notes.push(`last error: ${msg(error)}`);
-    if (notes.length) toast(`Finished, but ${notes.join("; ")}`, failed > 0);
-    else toast(`Done — ${parsed.cues.length} line(s) translated.`);
-    btn("saveBtn").disabled = false;
+    toast(`Done — ${notes.join("; ")}.`, failed > 0);
   } catch (err) {
-    refreshTranslationCells();
-    if (isAbort(err)) toast("Cancelled — partial result kept. You can still Save.");
-    else toast(`Error: ${msg(err)}`, true);
-    btn("saveBtn").disabled = false;
+    if (before.cues.some(isFinished) && !all.some(isFinished)) {
+      // Nothing came of the new language: put the old translation back.
+      all.forEach((cue, i) => Object.assign(cue, { flag: undefined }, before.cues[i]));
+      runLang = before.lang;
+      applyLang();
+    }
+    if (isAbort(err)) toast(`Cancelled — ${count()}.`);
+    else toast(`Error: ${msg(err)} (${count()})`, true);
   } finally {
-    setBusy(false);
-    abort = null;
+    unsaved ||= all.some((c, i) => c.text !== before.cues[i].text);
+    endRun();
   }
 }
 
 /** Re-run translation for a single cue (used by the per-row ↻ button). */
-async function retranslateOne(cue: Cue, txtEl: HTMLElement, button: HTMLButtonElement): Promise<void> {
+async function retranslateOne(cue: Cue): Promise<void> {
+  const run = parsed && startRun();
+  if (!run) return;
   persist();
-  if (!settings.baseUrl || !settings.model) {
-    return toast("Set the model in Model & connection first.", true);
-  }
-  button.disabled = true;
-  if (runLang === null) {
-    runLang = settings.targetLang;
-    applyLang();
-  }
   const before = cue.text;
   try {
-    await translateCues({
-      cues: [cue],
-      backend: new LlmClient(currentConfig(), transport),
-      sourceName: promptName(settings.sourceLang),
-      targetName: promptName(outputLang()),
-      batchSize: 1,
-      contextLines: 0,
-      contextNote: settings.contextNote,
-      glossary: parseGlossary(settings.glossary),
-      tone: settings.tone,
-      rtl: isRtl(outputLang()),
-      maxRetries: 2,
-    });
-    txtEl.textContent = shownText(cue);
-    if (cue.text !== before) markEdited();
+    if (!(await isReadyToTranslate())) return;
+    if (runLang === null) {
+      runLang = settings.targetLang;
+      applyLang();
+    }
+    await translateLines(parsed!, new Set([cue]), run.signal);
   } catch (err) {
-    toast(`Retranslate failed: ${msg(err)}`, true);
+    if (isAbort(err)) toast("Cancelled.");
+    else toast(`Retranslate failed: ${msg(err)}`, true);
   } finally {
-    updateBadge(cue);
-    button.disabled = false;
+    unsaved ||= cue.text !== before;
+    endRun();
   }
 }
 
@@ -766,12 +845,13 @@ function replaceAll(): void {
   const repl = el<HTMLInputElement>("replaceInput").value;
   let count = 0;
   for (const cue of parsed.cues) {
+    if (isPending(cue)) continue;
     const replaced = replaceInText(shownText(cue), find, repl);
     if (replaced.count > 0) setUserText(cue, replaced.text);
     count += replaced.count;
   }
-  refreshTranslationCells();
   if (count > 0) {
+    refreshTranslationCells();
     toast(`Replaced ${count} occurrence(s).`);
   } else {
     toast("No matches.");
@@ -784,7 +864,8 @@ async function saveFile(): Promise<void> {
     const path = await saveSubtitle(defaultOutputPath(loaded.path, outputLang()), parsed.serialize());
     if (path) {
       lastSavedPath = path;
-      btn("openFolderBtn").disabled = false;
+      unsaved = false;
+      updateControls();
       toast(`Saved: ${path}`);
     }
   } catch (err) {
@@ -842,11 +923,15 @@ async function setupDragAndDrop(): Promise<void> {
 
 function setupShortcuts(): void {
   document.addEventListener("keydown", (e) => {
-    const ctrl = e.ctrlKey || e.metaKey;
-    if (ctrl && e.key.toLowerCase() === "o") {
+    const ctrl = (e.ctrlKey || e.metaKey) && !e.altKey;
+    // On a non-Latin keyboard layout `key` is another letter: go by position.
+    const letter = (/^[a-z]$/i.test(e.key) ? e.key : e.code.replace("Key", "")).toLowerCase();
+    if (e.key === "F5" || (ctrl && letter === "r")) {
+      e.preventDefault(); // a reload would drop the file, the edits and the API key
+    } else if (ctrl && letter === "o") {
       e.preventDefault();
       void browse();
-    } else if (ctrl && e.key.toLowerCase() === "s") {
+    } else if (ctrl && letter === "s") {
       e.preventDefault();
       if (!btn("saveBtn").disabled) void saveFile();
     } else if (ctrl && e.key === "Enter") {
@@ -855,6 +940,17 @@ function setupShortcuts(): void {
     } else if (e.key === "Escape") {
       if (!btn("cancelBtn").disabled) abort?.abort();
     }
+  });
+}
+
+/** The webview's own ways to reload the page, which would lose everything. */
+function setupReloadGuard(): void {
+  document.addEventListener("contextmenu", (e) => {
+    const target = e.target as HTMLElement;
+    if (!target.closest("input, textarea, [contenteditable]:not([contenteditable=false])")) e.preventDefault();
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if (abort || unsaved) e.preventDefault();
   });
 }
 
@@ -893,6 +989,7 @@ function wireEvents(): void {
   }
   setupModelDropdown();
   setupShortcuts();
+  setupReloadGuard();
 }
 
 async function init(): Promise<void> {

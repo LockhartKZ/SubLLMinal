@@ -15,6 +15,9 @@ const tauri = vi.hoisted(() => ({
   written: [] as { path: string; contents: string }[],
   saveDialog: [] as any[],
   openPath: null as string | null,
+  /** Questions asked, and the button to press for the next ones. */
+  asked: [] as string[],
+  press: "",
   drop: null as null | ((e: any) => Promise<void> | void),
   fetch: null as unknown as (url: string, init: RequestInit) => Promise<Response>,
 }));
@@ -32,6 +35,7 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: async () => tauri.openPath,
   save: async (opts: any) => (tauri.saveDialog.push(opts), opts.defaultPath),
+  message: async (text: string) => (tauri.asked.push(text), tauri.press),
 }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: async () => {} }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -138,6 +142,8 @@ beforeEach(() => {
   tauri.files.clear();
   tauri.written.length = 0;
   tauri.saveDialog.length = 0;
+  tauri.asked.length = 0;
+  tauri.press = "Redo everything";
   sent = [];
   serve(echoServer);
   // Each boot adds listeners to the one shared document: remove them afterwards.
@@ -279,6 +285,229 @@ describe("switching providers", () => {
     await set("preset", "custom");
     expect(sent.length).toBe(before);
     expect(el("connStatus").textContent).toMatch(/Base URL/);
+  });
+});
+
+const disabled = (id: string) => el<HTMLButtonElement>(id).disabled;
+const shown = () => cells().map((c) => c.textContent);
+const press = (init: KeyboardEventInit) => {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  document.dispatchEvent(event);
+  return event;
+};
+/** A server that answers each chat request only when told to. */
+function slowServer() {
+  const waiting: (() => void)[] = [];
+  serve((url, body, init) => {
+    if (url.endsWith("/models")) return models("m1");
+    return new Promise((resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject("Request canceled"));
+      waiting.push(() => resolve(translate(body, (s) => s.toUpperCase())));
+    });
+  });
+  return { waiting, answerNext: () => waiting.shift()!() };
+}
+const chats = () => sent.filter((s) => s.url.endsWith("/chat/completions"));
+/** Fails with this status from the given chat request on. */
+const failingFrom = (n: number, status: number): Handler => (url, body) => {
+  if (url.endsWith("/models")) return models("m1");
+  return chats().length >= n ? json({ error: { message: "nope" } }, { status }) : translate(body, (s) => s.toUpperCase());
+};
+const fr = { model: "m1", targetLang: "fr" };
+
+describe("editing a line", () => {
+  it("a visit to a cell changes nothing", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello", "1945", "World"));
+    expect(shown()).toEqual(["", "1945", ""]);
+    for (const cell of cells()) {
+      cell.dispatchEvent(new Event("focus"));
+      cell.dispatchEvent(new Event("blur"));
+    }
+    expect(disabled("saveBtn")).toBe(true);
+    await translateFile();
+    expect(await savedLines()).toEqual(["HELLO", "1945", "WORLD"]);
+  });
+
+  it("Ctrl+S saves what is on screen, also while the cursor is in the cell", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello"));
+    cells()[0].textContent = "Salut";
+    cells()[0].dispatchEvent(new Event("input", { bubbles: true }));
+    press({ key: "s", code: "KeyS", ctrlKey: true });
+    await flush();
+    expect(tauri.written.at(-1)!.contents).toContain("Salut");
+  });
+
+  it("can empty a line", async () => {
+    await boot(fr);
+    await openFile(SRT("Subtitles by X", "Hello"));
+    await translateFile();
+    editCell(0, "");
+    expect(await savedLines()).toEqual(["", "HELLO"]);
+  });
+});
+
+describe("one run at a time", () => {
+  it("refuses to open a file while a run is active", async () => {
+    await boot(fr);
+    const { waiting, answerNext } = slowServer();
+    await openFile(SRT("Hello"), "C:/subs/a.srt");
+    click("translateBtn");
+    await vi.waitFor(() => expect(waiting.length).toBe(1));
+    await openFile(SRT("Other"), "C:/subs/b.srt");
+    expect(toastText()).toContain("running");
+    expect(el("fileInfo").textContent).toContain("a.srt");
+    expect(el("recentFiles")).toMatchObject({ disabled: true });
+    answerNext();
+    await vi.waitFor(() => expect(shown()).toEqual(["HELLO"]));
+  });
+
+  it("starts one run when Translate is pressed twice while the model is looked up", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello"));
+    await set("model", "");
+    click("translateBtn");
+    click("translateBtn");
+    press({ key: "Enter", ctrlKey: true });
+    await vi.waitFor(() => expect(shown()).toEqual(["HELLO"]));
+    await flush();
+    expect(chats().length).toBe(1);
+  });
+
+  it("blocks the page's own reload keys and menu, and asks before a reload loses work", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello"));
+    expect(press({ key: "F5" }).defaultPrevented).toBe(true);
+    expect(press({ key: "r", code: "KeyR", ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(press({ key: "ق", code: "KeyR", ctrlKey: true }).defaultPrevented).toBe(true);
+    const menu = (target: HTMLElement) =>
+      !target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    expect(menu(document.body)).toBe(true);
+    expect(menu(el("contextNote"))).toBe(false);
+    const leaving = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    expect(leaving()).toBe(false);
+    await translateFile();
+    expect(leaving()).toBe(true);
+    await savedLines();
+    expect(leaving()).toBe(false);
+  });
+});
+
+describe("a run that did not finish everything", () => {
+  const many = SRT(...Array.from({ length: 9 }, (_, i) => `line ${i}`));
+
+  it("cannot be saved when nothing was translated", async () => {
+    await boot({ ...fr, batchSize: 3 });
+    serve(failingFrom(0, 401));
+    await openFile(many);
+    await translateFile();
+    expect(toastText()).toMatch(/^Error: .*0 of 9 lines translated/);
+    expect(shown().join("")).toBe("");
+    expect(disabled("saveBtn")).toBe(true);
+    expect(el("findReplace").hidden).toBe(true);
+  });
+
+  it("shows which lines are missing, and then translates only those", async () => {
+    await boot({ ...fr, batchSize: 3 });
+    serve(failingFrom(2, 401));
+    await openFile(many);
+    await translateFile();
+    expect(toastText()).toContain("3 of 9 lines translated");
+    expect(shown()).toEqual(["LINE 0", "LINE 1", "LINE 2", "", "", "", "", "", ""]);
+    editCell(0, "mine");
+
+    serve(echoServer);
+    sent = [];
+    tauri.press = "Only what is left";
+    await translateFile();
+    expect(tauri.asked[0]).toContain("3 of 9");
+    expect(chats().length).toBe(2);
+    expect(shown()[0]).toBe("mine");
+    expect(toastText()).toBe("Done — 9 of 9 lines translated.");
+  });
+
+  it("leaves finished lines alone when the user cancels the question", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello"));
+    await translateFile();
+    editCell(0, "mine");
+    sent = [];
+    tauri.press = "Cancel";
+    await translateFile();
+    expect(chats().length).toBe(0);
+    expect(shown()).toEqual(["mine"]);
+  });
+
+  it("keeps the old translation when redoing it fails, in the same and in another language", async () => {
+    await boot({ ...fr, targetLang: "ar" });
+    await openFile(SRT("Hello"));
+    await translateFile();
+    serve(failingFrom(0, 401));
+    await translateFile();
+    expect(shown()).toEqual(["HELLO"]);
+    await set("targetLang", "fr");
+    await translateFile();
+    expect(tauri.asked.at(-1)).toMatch(/into Arabic.*into French/);
+    expect(shown()).toEqual(["HELLO"]);
+    expect(cells()[0].lang).toBe("ar");
+  });
+
+  it("does not mix two languages", async () => {
+    await boot({ ...fr, batchSize: 3 });
+    await openFile(many);
+    await translateFile();
+    await set("targetLang", "es");
+    sent = [];
+    serve(failingFrom(2, 401));
+    await translateFile();
+    expect(shown().filter(Boolean)).toEqual(["LINE 0", "LINE 1", "LINE 2"]);
+    expect(cells()[0].lang).toBe("es");
+  });
+});
+
+describe("retranslating one line", () => {
+  const again = (i: number) => document.querySelectorAll<HTMLButtonElement>(".retrans")[i].click();
+
+  it("gives the lines above as context, and can be cancelled", async () => {
+    await boot(fr);
+    await openFile(SRT("one", "two", "three"));
+    await translateFile();
+    sent = [];
+    const { waiting } = slowServer();
+    again(2);
+    await vi.waitFor(() => expect(waiting.length).toBe(1));
+    const prompt = chats()[0].body.messages.at(-1).content;
+    expect(prompt).toContain("one  =>  ONE\ntwo  =>  TWO");
+    expect(prompt).not.toMatch(/\[\[[01]\]\]/);
+    expect(cells()[2].contentEditable).toBe("false");
+    expect(disabled("translateBtn")).toBe(true);
+    click("cancelBtn");
+    await vi.waitFor(() => expect(disabled("translateBtn")).toBe(false));
+    expect(toastText()).toBe("Cancelled.");
+    expect(shown()).toEqual(["ONE", "TWO", "THREE"]);
+  });
+
+  it("works on a file that was not translated yet", async () => {
+    await boot(fr);
+    await openFile(SRT("one", "two"));
+    again(1);
+    await vi.waitFor(() => expect(shown()).toEqual(["", "TWO"]));
+    expect(disabled("saveBtn")).toBe(false);
+  });
+});
+
+describe("a new file", () => {
+  it("does not keep the last file's progress", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello"));
+    await translateFile();
+    expect(el("progressWrap").hidden).toBe(false);
+    await openFile(SRT("Other"), "C:/subs/b.srt");
+    expect(el("progressWrap").hidden).toBe(true);
+    expect(el("progressText").textContent).toBe("");
+    expect(disabled("saveBtn")).toBe(true);
+    expect(el("findReplace").hidden).toBe(true);
   });
 });
 

@@ -172,7 +172,7 @@ input, select {
 .cps-badge[hidden] { display: none; }
 .cell.trans .txt { white-space: pre-wrap; word-break: break-word; min-height: 1em; outline: none; border-radius: 4px; }
 .cell.trans .txt:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
-.cell.trans .txt:empty::before { content: "…"; color: var(--border); }
+.cell.trans .txt.pending:empty::before { content: "…"; color: var(--muted); }
 .retrans {
   position: absolute; top: 4px; right: 4px;
   width: 22px; height: 22px; padding: 0; line-height: 1;

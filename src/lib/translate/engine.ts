@@ -6,8 +6,7 @@ import {
   reconcileTokens,
   restoreTags,
   tagsIntact,
-  hasTranslatableText,
-  isDrawingOrKaraoke,
+  isTranslatable,
   stripTokens,
   tokenRe,
 } from "../subtitle/tags";
@@ -74,7 +73,7 @@ export interface TranslateParams {
 }
 
 export interface TranslateResult {
-  /** Lines without a usable translation: `status` is "failed", `flag` says why. */
+  /** Lines without a usable new translation: `flag` says why. */
   failed: number;
   /** Lines that kept their first draft because the refine pass gave nothing usable. */
   unrefined: number;
@@ -128,8 +127,8 @@ function suspicion(p: Prepared, text: string): string | undefined {
  * subset; finally translate stubborn lines one at a time (which always aligns),
  * and reconcile any missing tokens so styling is not lost.
  *
- * A line that cannot be translated keeps its text and is marked "failed", and
- * the run goes on. It throws when cancelled, when going on is pointless (see
+ * A line that cannot be translated keeps its text, is marked "failed" unless it
+ * had a translation already, and the run goes on. It throws when cancelled, when going on is pointless (see
  * `isHopeless`), and when nothing at all could be translated.
  */
 export async function translateCues(params: TranslateParams): Promise<TranslateResult> {
@@ -150,12 +149,10 @@ export async function translateCues(params: TranslateParams): Promise<TranslateR
     // may already hold a previous translation or a manual edit.
     const source = cue.source ?? cue.text;
     const { masked, map } = maskTags(source);
-    const translatable = hasTranslatableText(masked) && !isDrawingOrKaraoke(source);
-    return { index, cue, masked, map, translatable };
+    return { index, cue, masked, map, translatable: isTranslatable(source) };
   });
   const work = prepared.filter((p) => !only || only.has(p.cue));
   const translatables = work.filter((p) => p.translatable);
-  for (const { cue } of translatables) cue.status = cue.flag = undefined;
 
   const result: TranslateResult = { failed: 0, unrefined: 0 };
   let translated = 0;
@@ -241,8 +238,10 @@ export async function translateCues(params: TranslateParams): Promise<TranslateR
   };
 
   const fail = (p: Prepared, err: unknown) => {
-    p.cue.status = "failed";
-    p.cue.flag = `Not translated. ${err instanceof Error ? err.message : err}`;
+    const reason = err instanceof Error ? err.message : err;
+    const hasOlder = p.cue.status === "done" || p.cue.status === "edited";
+    p.cue.flag = `${hasOlder ? "Kept the earlier translation" : "Not translated"}. ${reason}`;
+    if (!hasOlder) p.cue.status = "failed";
     result.failed++;
     tick();
   };

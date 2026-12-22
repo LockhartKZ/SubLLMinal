@@ -14,7 +14,7 @@ import {
   type LlmConfig,
 } from "./lib/llm/client";
 import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
-import { BIDI_CONTROLS, replaceInText } from "./lib/subtitle/tags";
+import { BIDI_CONTROLS, isDrawingOrKaraoke, replaceInText } from "./lib/subtitle/tags";
 import { fixRtlText } from "./lib/translate/bidi";
 import { translateCues } from "./lib/translate/engine";
 import { parseGlossary } from "./lib/translate/glossary";
@@ -442,8 +442,10 @@ function handleLoaded(file: LoadedFile): void {
   loaded = file;
   parsed = parseSubtitle(file.content, file.format);
   runLang = null;
+  const skipped = parsed.cues.filter((c) => isDrawingOrKaraoke(c.text)).length;
   el("fileInfo").textContent =
-    `${file.name} — ${parsed.cues.length} line(s) · ${file.format.toUpperCase()}`;
+    `${file.name} — ${parsed.cues.length} line(s) · ${file.format.toUpperCase()}` +
+    (skipped ? ` · ${skipped} drawing or karaoke line(s) stay as they are` : "");
   renderPreview(parsed);
   btn("translateBtn").disabled = parsed.cues.length === 0;
   btn("saveBtn").disabled = true;

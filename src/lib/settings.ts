@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { load, type Store } from "@tauri-apps/plugin-store";
 import { DEFAULT_PRESET_ID } from "./llm/presets";
 
@@ -61,6 +62,11 @@ let storePromise: Promise<Store> | null = null;
 function getStore(): Promise<Store> {
   if (!storePromise) storePromise = load(STORE_FILE, { defaults: {}, autoSave: false });
   return storePromise;
+}
+
+/** Copy a damaged settings file before it is replaced. Returns the copy's path. */
+export async function rescueSettings(): Promise<string | null> {
+  return invoke<string | null>("rescue_settings", { name: STORE_FILE }).catch(() => null);
 }
 
 export async function loadSettings(): Promise<AppSettings> {

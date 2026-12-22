@@ -1,6 +1,16 @@
 import { describe, it, expect } from "vitest";
 import { parseGlossary } from "../src/lib/translate/glossary";
 
+describe("separators", () => {
+  it.each(["king = roi", "king => roi", "king -> roi", "king → roi", "king\troi", "king\t= roi", "king=roi"])(
+    "%j",
+    (line) => expect(parseGlossary(line)).toEqual([{ source: "king", target: "roi" }]),
+  );
+  it("keeps a hyphen or a colon inside a term", () => {
+    expect(parseGlossary("e-mail: x = courriel")).toEqual([{ source: "e-mail: x", target: "courriel" }]);
+  });
+});
+
 describe("parseGlossary", () => {
   it("parses `source = target` lines", () => {
     const g = parseGlossary("grandmaster = أستاذ كبير\nKasparov = كاسباروف");

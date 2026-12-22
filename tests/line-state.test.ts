@@ -53,6 +53,14 @@ describe("replies that are not a translation", () => {
     expect(cues[0].flag).toMatch(/tags/);
   });
 
+  it("keeps an earlier translation when a new attempt fails", async () => {
+    const cues = cuesOf("Hello", "Bye");
+    Object.assign(cues[0], { text: "Bonjour", status: "edited" });
+    await run({ cues, backend: replying("[[1]] Salut\n[[0]]") });
+    expect(cues[0]).toMatchObject({ text: "Bonjour", status: "edited" });
+    expect(cues[0].flag).toMatch(/^Kept the earlier/);
+  });
+
   it("clears an old flag when the line is translated again", async () => {
     const cues = cuesOf("Hello");
     Object.assign(cues[0], { status: "failed", flag: "old" });

@@ -38,10 +38,18 @@ export function parseSrt(input: string): ParsedSubtitle {
 
   const blocks = timings.map((timing, n): SrtBlock => {
     const next = timings[n + 1];
-    // The next cue starts at its number, when it has one.
     let last = next === undefined ? parts.length - 1 : next - 2;
-    if (next !== undefined && last > timing && NUMBER.test(parts[last])) last -= 2;
-    while (last > timing && !parts[last].trim()) last -= 2;
+    const skipBlankLines = () => {
+      while (last > timing && !parts[last].trim()) last -= 2;
+    };
+    skipBlankLines();
+    // The next cue starts at its number, when it has one: right above its time, or
+    // with blank lines on both sides. Otherwise the digits belong to this text.
+    const isNumber = next !== undefined && last > timing && NUMBER.test(parts[last]);
+    if (isNumber && (last === next - 2 || !parts[last - 2].trim())) {
+      last -= 2;
+      skipBlankLines();
+    }
 
     const lines: string[] = [];
     for (let i = timing + 2; i <= last; i += 2) lines.push(parts[i]);

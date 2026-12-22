@@ -74,21 +74,137 @@ export function restoreTags(masked: string, map: string[]): string {
   return masked.replace(tokenRe(), (_whole, n: string) => map[Number(n)] ?? "");
 }
 
-/** Sorted multiset of token indices present in a masked string. */
+/** Token numbers in the order they appear. */
 export function tokenIds(masked: string): number[] {
-  const re = tokenRe();
-  const ids: number[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(masked))) ids.push(Number(m[1]));
-  return ids.sort((a, b) => a - b);
+  return [...masked.matchAll(tokenRe())].map((m) => Number(m[1]));
 }
 
-/** True when two masked strings contain exactly the same token multiset. */
+/** True when two masked strings contain exactly the same tokens, in any order. */
 export function sameTokens(a: string, b: string): boolean {
-  const ai = tokenIds(a);
-  const bi = tokenIds(b);
-  if (ai.length !== bi.length) return false;
-  return ai.every((v, i) => v === bi[i]);
+  const sorted = (s: string) => tokenIds(s).sort((x, y) => x - y).join();
+  return sorted(a) === sorted(b);
+}
+
+/** Opening tag -> closing tag, as token numbers: `<i>…</i>`, `{\i1}…{\i0}`. */
+function tagPairs(map: string[]): Map<number, number> {
+  const open = new Map<string, number[]>();
+  const pairs = new Map<number, number>();
+  map.forEach((tag, i) => {
+    const html = /^<(\/?)([a-z]+)/i.exec(tag);
+    const ass = /^\{.*?\\([ibus])(?![a-z])(\d*)/i.exec(tag);
+    const name = (html?.[2] ?? ass?.[1])?.toLowerCase();
+    if (!name) return;
+    if (html ? !html[1] : Number(ass![2])) {
+      open.set(name, [...(open.get(name) ?? []), i]);
+      return;
+    }
+    const opener = open.get(name)?.pop();
+    if (opener !== undefined) pairs.set(opener, i);
+  });
+  return pairs;
+}
+
+/**
+ * Whether tokens in this order still style the right words: each closing tag
+ * after its opening tag, and other ASS overrides (colour, font…) in sequence.
+ */
+function isSafeOrder(ids: number[], map: string[]): boolean {
+  const pairs = tagPairs(map);
+  const paired = new Set([...pairs].flat());
+  const overrides = ids.filter((id) => map[id]?.startsWith("{") && !paired.has(id));
+  return (
+    overrides.every((id, i) => i === 0 || overrides[i - 1] < id) &&
+    [...pairs].every(([o, c]) => !ids.includes(o) || !ids.includes(c) || ids.indexOf(o) < ids.indexOf(c))
+  );
+}
+
+/**
+ * Whether `candidate` carries the source's tokens usably. `strict` wants the
+ * source's order; otherwise another order will do if it is safe, because word
+ * order differs between languages.
+ */
+export function tagsIntact(source: string, candidate: string, map: string[], strict: boolean): boolean {
+  const ids = tokenIds(candidate);
+  if (tokenIds(source).join() === ids.join()) return true;
+  return !strict && sameTokens(source, candidate) && isSafeOrder(ids, map);
+}
+
+/** Scripts written without spaces, where a line may break between any two letters. */
+const UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}]/u;
+
+/**
+ * Give a translation back the tokens it lost, as close to where the source had
+ * them as can be told: around the text for tags that wrapped it, otherwise at
+ * the space nearest the same relative position. A pair around some words in the
+ * middle is dropped, because there is no telling which words it belongs to now.
+ */
+export function reconcileTokens(source: string, candidate: string, map: string[] = []): string {
+  const want = tokenIds(source);
+  const pairs = tagPairs(map);
+  const closers = new Set(pairs.values());
+  const isBreak = (id: number) => new RegExp(`^(?:${LINE_BREAK.source})$`).test(map[id] ?? "");
+
+  let kept = new Set<number>();
+  let text = candidate
+    .split(/(⟦\d+⟧)/)
+    .map((part, i) => {
+      if (i % 2 === 0) return part.replace(/\[\[\d+\]\]|⟦\s*\d*|\d*\s*⟧/g, ""); // damaged markers
+      const id = Number(part.slice(1, -1));
+      if (!want.includes(id) || kept.has(id)) return "";
+      kept.add(id);
+      return part;
+    })
+    .join("");
+  if (!isSafeOrder(tokenIds(text), map)) {
+    text = text.replace(tokenRe(), "");
+    kept = new Set();
+  }
+  text = text.replace(/ {2,}/g, " ").trim();
+
+  const plain = (s: string) => s.replace(tokenRe(), "").trim();
+  const total = plain(source).length || 1;
+  const sourceAt = (id: number) => source.indexOf(`⟦${id}⟧`);
+  /** Visible characters before a token in the source. */
+  const lead = (id: number) => plain(source.slice(0, sourceAt(id))).length;
+  const inMiddle = (id: number) => lead(id) > 0 && plain(source.slice(sourceAt(id))).length > 0;
+  const missing = new Set(want.filter((id) => !kept.has(id) && map[id] !== "\\h"));
+  for (const [o, c] of pairs) {
+    if (missing.has(o) && missing.has(c) && inMiddle(o) && inMiddle(c)) {
+      missing.delete(o);
+      missing.delete(c);
+    }
+  }
+
+  const insert = (at: number, id: number) => (text = `${text.slice(0, at)}⟦${id}⟧${text.slice(at)}`);
+  for (const id of missing) {
+    const token = `⟦${id}⟧`;
+    const [prev, next] = [want[want.indexOf(id) - 1], want[want.indexOf(id) + 1]].map((n) => `⟦${n}⟧`);
+    if (source.includes(prev + token) && text.includes(prev)) insert(text.indexOf(prev) + prev.length, id);
+    else if (source.includes(token + next) && text.includes(next)) insert(text.indexOf(next), id);
+    else if (lead(id) === 0) insert(0, id);
+    else if (!inMiddle(id)) insert(text.length, id);
+    else {
+      const target = (lead(id) / total) * plain(text).length;
+      const distance = (at: number) => Math.abs(plain(text.slice(0, at)).length - target);
+      const nearest = (at: number[]) => at.sort((a, b) => distance(a) - distance(b))[0];
+      const space = nearest([...text.matchAll(/ /g)].map((m) => m.index));
+      if (space !== undefined) {
+        // An opening tag goes after the space (and any tag already there).
+        const after = space + 1 + /^(?:⟦\d+⟧)*/.exec(text.slice(space + 1))![0].length;
+        insert(isBreak(id) || closers.has(id) ? space : after, id);
+      } else if (!isBreak(id)) insert(closers.has(id) ? text.length : 0, id);
+      else if (UNSPACED.test(text)) insert(nearest([...text.matchAll(/(?!\d*⟧)/gu)].map((m) => m.index)), id);
+    }
+    if (isBreak(id)) text = text.replace(new RegExp(` ?${token} ?`), token);
+  }
+  // A pair that ended up reversed, or half of one, would style the wrong words.
+  for (const [o, c] of pairs) {
+    const [from, to] = [text.indexOf(`⟦${o}⟧`), text.indexOf(`⟦${c}⟧`)];
+    if (from < 0 || to < from) {
+      text = text.replace(`⟦${o}⟧`, "").replace(`⟦${c}⟧`, "");
+    }
+  }
+  return text;
 }
 
 /** Remove tokens entirely — used to build human-readable translation context. */

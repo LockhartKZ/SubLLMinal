@@ -2,8 +2,9 @@ import { LlmError, isTransientLlmError, type ChatBackend, type ChatMessage } fro
 import type { Cue } from "../subtitle/types";
 import {
   maskTags,
+  reconcileTokens,
   restoreTags,
-  sameTokens,
+  tagsIntact,
   hasTranslatableText,
   stripTokens,
 } from "../subtitle/tags";
@@ -169,13 +170,13 @@ export async function translateCues(params: TranslateParams): Promise<void> {
   };
 
   // Translate a group; commit the good ones, return the lines still unresolved.
-  const runGroup = async (items: Prepared[], strict: boolean): Promise<Prepared[]> => {
+  const runGroup = async (items: Prepared[], strict: boolean, anyOrder: boolean): Promise<Prepared[]> => {
     const batch: BatchLine[] = items.map((p) => ({ id: p.cue.id, masked: p.masked }));
     const messages = buildMessages(sourceName, targetName, batch, context.slice(-contextLines), strict, guidance);
     const map = parseTranslations(await chat(messages, items.length));
     return items.filter((p) => {
       const cand = map.get(p.cue.id);
-      if (cand === undefined || !sameTokens(p.masked, cand)) return true;
+      if (cand === undefined || !tagsIntact(p.masked, cand, p.map, !anyOrder)) return true;
       commit(p, cand);
       return false;
     });
@@ -193,7 +194,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
     );
     const reply = await chat(messages, 1);
     const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply, p.masked);
-    commit(p, sameTokens(p.masked, parsed) ? parsed : reconcileTokens(p.masked, parsed));
+    commit(p, tagsIntact(p.masked, parsed, p.map, false) ? parsed : reconcileTokens(p.masked, parsed, p.map));
   };
 
   const processBatch = async (slice: Prepared[]): Promise<void> => {
@@ -201,7 +202,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
     try {
       for (let attempt = 0; attempt <= maxRetries && todo.length > 0; attempt++) {
         ensureNotAborted();
-        todo = await runGroup(todo, attempt > 0);
+        todo = await runGroup(todo, attempt > 0, attempt === maxRetries);
       }
     } catch (err) {
       if (!isTimeout(err) || todo.length < 2) throw err;
@@ -245,7 +246,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
 
     for (const p of slice) {
       const cand = map?.get(p.cue.id);
-      if (cand !== undefined && sameTokens(p.masked, cand)) finalize(p, cand);
+      if (cand !== undefined && tagsIntact(p.masked, cand, p.map, false)) finalize(p, cand);
       done++;
       params.onProgress?.(done, total);
     }
@@ -295,31 +296,4 @@ async function runPool(
   const workers = Math.max(1, Math.min(limit, jobs));
   await Promise.all(Array.from({ length: workers }, worker));
   if (failed) throw firstError;
-}
-
-/** Force `candidate` to carry exactly the formatting tokens of `sourceMasked`. */
-export function reconcileTokens(sourceMasked: string, candidate: string): string {
-  const TOKEN = /⟦(\d+)⟧/g;
-  const want = new Map<number, number>();
-  let m: RegExpExecArray | null;
-  while ((m = TOKEN.exec(sourceMasked))) want.set(Number(m[1]), (want.get(Number(m[1])) ?? 0) + 1);
-
-  const seen = new Map<number, number>();
-  let cleaned = candidate.replace(TOKEN, (whole, n: string) => {
-    const id = Number(n);
-    const allowed = want.get(id) ?? 0;
-    const used = seen.get(id) ?? 0;
-    if (used < allowed) {
-      seen.set(id, used + 1);
-      return whole;
-    }
-    return ""; // drop unknown/extra token
-  });
-
-  const missing: string[] = [];
-  for (const [id, cnt] of want) {
-    for (let k = seen.get(id) ?? 0; k < cnt; k++) missing.push(`⟦${id}⟧`);
-  }
-  if (missing.length) cleaned = cleaned.trimEnd() + missing.join("");
-  return cleaned;
 }

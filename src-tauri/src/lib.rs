@@ -1,31 +1,113 @@
-/// Read a subtitle the user picked, auto-detecting its text encoding and
-/// returning UTF-8.
-///
-/// Subtitles arrive in many encodings (UTF-8, UTF-8/UTF-16 with a BOM,
-/// Windows-1256 for Arabic, Windows-1251 for Cyrillic, etc.). We honour a BOM
-/// when present and otherwise let `chardetng` guess, then decode to UTF-8 with
-/// `encoding_rs`. Invalid bytes become the replacement character rather than
-/// failing the whole file. We use a custom command (instead of the fs plugin)
-/// so any path the user explicitly chooses works without fs-scope globs.
-fn decode_to_utf8(bytes: &[u8]) -> String {
-    let mut detector = chardetng::EncodingDetector::new();
-    detector.feed(bytes, true);
-    // `decode` re-checks for a BOM and overrides the guess if one is present.
-    let guess = detector.guess(None, true);
-    let (text, _encoding, _had_errors) = guess.decode(bytes);
-    text.into_owned()
+use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
+use std::{fs, io::Write, path::Path};
+
+/// UTF-16 without a byte-order mark: digits, times and line ends have a zero in
+/// every other byte.
+fn guess_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let zeros = |offset: usize| {
+        head.iter()
+            .skip(offset)
+            .step_by(2)
+            .filter(|b| **b == 0)
+            .count()
+    };
+    let (even, odd) = (zeros(0), zeros(1));
+    let enough = head.len() / 8; // a quarter of the characters
+    if odd > enough && odd > 4 * even {
+        Some(UTF_16LE)
+    } else if even > enough && even > 4 * odd {
+        Some(UTF_16BE)
+    } else {
+        None
+    }
 }
 
+/// UTF-8 text, also with a few damaged bytes (these become U+FFFD). `None` when
+/// the file looks like another encoding.
+fn decode_utf8(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let damaged = text.matches('\u{FFFD}').count();
+    let good = text.chars().filter(|c| !c.is_ascii()).count() - damaged;
+    // An escape byte means ISO-2022-JP, which is plain ASCII to a UTF-8 decoder.
+    (good >= 3 * damaged && !bytes.contains(&0x1B)).then(|| text.into_owned())
+}
+
+/// Decode a subtitle to UTF-8. They arrive in many encodings (UTF-8, UTF-16,
+/// Windows-1256 for Arabic, Windows-1251 for Cyrillic, etc.): honour a
+/// byte-order mark, then try UTF-16 and UTF-8, then let `chardetng` guess.
+fn decode_to_utf8(bytes: &[u8]) -> String {
+    let encoding = match Encoding::for_bom(bytes) {
+        Some((encoding, _)) => encoding,
+        None => match guess_utf16(bytes) {
+            Some(encoding) => encoding,
+            None => {
+                if let Some(text) = decode_utf8(bytes) {
+                    return text;
+                }
+                let mut detector = chardetng::EncodingDetector::new();
+                detector.feed(bytes, true);
+                detector.guess(None, true)
+            }
+        },
+    };
+    encoding.decode(bytes).0.into_owned() // also removes the byte-order mark
+}
+
+/// More than any real subtitle, also with embedded fonts.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The commands below take any path the user picks (so the fs plugin's scopes
+/// do not fit), but only for subtitle files.
+fn check_extension(path: &str) -> Result<(), String> {
+    let extension = Path::new(path).extension().and_then(|e| e.to_str());
+    match extension.map(str::to_lowercase).as_deref() {
+        Some("srt" | "ass" | "ssa") => Ok(()),
+        _ => Err("The file name must end in .srt, .ass or .ssa.".into()),
+    }
+}
+
+/// Read a subtitle the user picked, as UTF-8.
 #[tauri::command]
 fn read_text_file(path: String) -> Result<String, String> {
-    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {path}: {e}"))?;
-    Ok(decode_to_utf8(&bytes))
+    check_extension(&path)?;
+    let fail = |e: std::io::Error| format!("Could not read {path}: {e}");
+    let info = fs::metadata(&path).map_err(fail)?;
+    if !info.is_file() || info.len() > MAX_BYTES {
+        return Err(format!("{path} is too large to be a subtitle file."));
+    }
+    Ok(decode_to_utf8(&fs::read(&path).map_err(fail)?))
+}
+
+/// Write to a new file beside the target and move it into place, so a full disk
+/// or a crash cannot damage the file that was there.
+fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    // Write through a link to the file it points at, not over the link.
+    let target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = target.with_file_name(name);
+    let written = (|| {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(contents)?;
+        if let Ok(old) = fs::metadata(&target) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.sync_all()?;
+        fs::rename(&temporary, &target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// Write UTF-8 text to the path the user picked via the save dialog.
 #[tauri::command]
 fn write_text_file(path: String, contents: String) -> Result<(), String> {
-    std::fs::write(&path, contents).map_err(|e| format!("Could not write {path}: {e}"))
+    check_extension(&path)?;
+    replace_file(Path::new(&path), contents.as_bytes())
+        .map_err(|e| format!("Could not write {path}: {e}"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -54,7 +136,111 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_to_utf8;
+    use super::{decode_to_utf8, read_text_file, write_text_file};
+    use encoding_rs::{
+        Encoding, GBK, ISO_2022_JP, SHIFT_JIS, WINDOWS_1251, WINDOWS_1252, WINDOWS_1256,
+    };
+    use std::{fs, path::PathBuf};
+
+    const SRT: &str = "1\r\n00:00:01,000 --> 00:00:02,000\r\n";
+
+    /// An empty folder for one test.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("subllminal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_byte_does_not_change_the_encoding() {
+        for text in [
+            "مرحبا بالعالم",
+            "Où est-ce qu'on va ? À l'école, déjà !",
+            "你好，世界",
+            "Привет, мир",
+        ] {
+            let file = format!("{SRT}{text}\r\n");
+            // A stray byte at the end, and a file cut off inside a character.
+            let stray = [file.as_bytes(), &[0xE9]].concat();
+            assert_eq!(decode_to_utf8(&stray), format!("{file}\u{FFFD}"));
+            let cut = [file.as_bytes(), &"م".as_bytes()[..1]].concat();
+            assert_eq!(decode_to_utf8(&cut), format!("{file}\u{FFFD}"));
+        }
+    }
+
+    #[test]
+    fn older_encodings_are_still_recognised() {
+        let cases: [(&'static Encoding, &str); 6] = [
+            (WINDOWS_1252, "Où est-ce qu'on va ? À l'école, déjà !"),
+            (WINDOWS_1256, "السلام عليكم، كيف حالك؟ نعم، شكرا"),
+            (WINDOWS_1251, "Привет, как дела? Всё хорошо, спасибо"),
+            (GBK, "你好，世界。我们明天在学校见面，好吗？"),
+            (SHIFT_JIS, "こんにちは、世界。明日学校で会いましょう"),
+            (ISO_2022_JP, "こんにちは、世界。明日学校で会いましょう"),
+        ];
+        for (encoding, text) in cases {
+            let (bytes, _, unmappable) = encoding.encode(text);
+            assert!(!unmappable);
+            assert_eq!(decode_to_utf8(&bytes), text, "{}", encoding.name());
+        }
+    }
+
+    #[test]
+    fn utf16_without_a_mark_is_decoded() {
+        for text in ["Hello", "مرحبا بالعالم", "你好，世界。我们明天在学校见面"]
+        {
+            let file = format!("{SRT}{text}\r\n");
+            let le: Vec<u8> = file.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let be: Vec<u8> = file.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            assert_eq!(decode_to_utf8(&le), file);
+            assert_eq!(decode_to_utf8(&be), file);
+        }
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_old_file() {
+        let dir = folder("save");
+        let path = dir.join("a.srt").to_str().unwrap().to_string();
+        write_text_file(path.clone(), "old".into()).unwrap();
+        write_text_file(path.clone(), "new".into()).unwrap();
+        assert_eq!(read_text_file(path.clone()).unwrap(), "new");
+
+        // A folder in the way of the temporary file makes the write fail.
+        let blocker = dir.join(format!("a.srt.{}.tmp", std::process::id()));
+        fs::create_dir(&blocker).unwrap();
+        assert!(write_text_file(path.clone(), "newer".into()).is_err());
+        assert_eq!(read_text_file(path).unwrap(), "new");
+        fs::remove_dir(&blocker).unwrap();
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "nothing left behind"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_subtitle_files_are_read_or_written() {
+        let dir = folder("extension");
+        for name in ["a.txt", "a", "a.srt.exe", ".srt"] {
+            let path = dir.join(name).to_str().unwrap().to_string();
+            fs::write(&path, "secret").unwrap();
+            assert!(read_text_file(path.clone()).is_err(), "{name}");
+            assert!(write_text_file(path.clone(), "x".into()).is_err(), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), b"secret");
+        }
+        let upper = dir.join("A.SRT").to_str().unwrap().to_string();
+        write_text_file(upper.clone(), "x".into()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&upper)
+            .unwrap()
+            .set_len(super::MAX_BYTES + 1)
+            .unwrap();
+        assert!(read_text_file(upper).unwrap_err().contains("too large"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn plain_utf8_is_unchanged() {
@@ -83,6 +269,9 @@ mod tests {
             0xC7, 0xE1, 0xD3, 0xE1, 0xC7, 0xE3, 0x20, 0xDA, 0xE1, 0xED, 0xE3,
         ];
         let decoded = decode_to_utf8(&bytes);
-        assert!(decoded.contains('ا') && decoded.contains('م'), "got {decoded:?}");
+        assert!(
+            decoded.contains('ا') && decoded.contains('م'),
+            "got {decoded:?}"
+        );
     }
 }

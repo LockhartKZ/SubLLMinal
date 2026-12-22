@@ -76,3 +76,34 @@ describe("cancel, timeout and dropped connections", () => {
   });
   afterEach(() => void vi.unstubAllGlobals());
 });
+
+describe("fields some models reject", () => {
+  it("omits an unset temperature", async () => {
+    let body: any;
+    await ask(client((b) => ((body = b), reply("hi"))));
+    expect("temperature" in body).toBe(false);
+  });
+
+  it("drops each rejected field, retries, and remembers it for that model", async () => {
+    const bodies: any[] = [];
+    const picky = (b: any) => {
+      bodies.push(b);
+      if ("temperature" in b) return ok({ error: { message: "Unsupported value: 'temperature' does not support 0.2" } }, { status: 400 });
+      if ("reasoning_effort" in b) return ok({ error: { message: "Unknown parameter: 'reasoning_effort'." } }, { status: 400 });
+      return reply("hi");
+    };
+    const c = client(picky, { temperature: 0.2, reasoningEffort: "none", model: "picky" });
+    expect((await ask(c)).text).toBe("hi");
+    expect(bodies.length).toBe(3);
+    const again = client(picky, { temperature: 0.2, reasoningEffort: "none", model: "picky" });
+    expect((await ask(again)).text).toBe("hi");
+    expect(bodies.length).toBe(4);
+  });
+
+  it("does not retry a 400 about something else", async () => {
+    let calls = 0;
+    const { err } = await ask(client(() => (calls++, ok("context too long", { status: 400 })), { temperature: 0.2 }));
+    expect(err?.status).toBe(400);
+    expect(calls).toBe(1);
+  });
+});

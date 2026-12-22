@@ -302,7 +302,7 @@ function applySettings(s: AppSettings): void {
   el<HTMLInputElement>("batchSize").value = String(s.batchSize);
   el<HTMLInputElement>("contextLines").value = String(s.contextLines);
   el<HTMLInputElement>("parallelRequests").value = String(s.parallelRequests);
-  el<HTMLInputElement>("temperature").value = String(s.temperature);
+  el<HTMLInputElement>("temperature").value = String(s.temperature ?? "");
   el<HTMLInputElement>("timeoutSec").value = String(s.timeoutSec ?? "");
   el<HTMLTextAreaElement>("contextNote").value = s.contextNote;
   el<HTMLTextAreaElement>("glossary").value = s.glossary;
@@ -319,6 +319,7 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
     const n = parseInt(el<HTMLInputElement>(id).value, 10);
     return Number.isFinite(n) ? n : def;
   };
+  const temperature = parseFloat(el<HTMLInputElement>("temperature").value);
   return {
     presetId: el<HTMLSelectElement>("preset").value,
     baseUrl: el<HTMLInputElement>("baseUrl").value.trim(),
@@ -329,7 +330,7 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
     batchSize: int("batchSize", 10),
     contextLines: int("contextLines", 6),
     parallelRequests: Math.max(1, int("parallelRequests", 1)),
-    temperature: parseFloat(el<HTMLInputElement>("temperature").value) || 0,
+    temperature: Number.isFinite(temperature) ? temperature : null,
     timeoutSec: int("timeoutSec", 0) || null,
     contextNote: el<HTMLTextAreaElement>("contextNote").value,
     glossary: el<HTMLTextAreaElement>("glossary").value,
@@ -350,7 +351,7 @@ function currentConfig(): LlmConfig {
     baseUrl: settings.baseUrl,
     model: settings.model,
     apiKey: settings.apiKey.trim() || undefined,
-    temperature: settings.temperature,
+    temperature: settings.temperature ?? undefined,
     timeoutMs: (settings.timeoutSec ?? (cloud ? 120 : 600)) * 1000,
     // Always explicit: "medium" when the toggle is on, "none" when off (so we
     // actively disable thinking instead of leaving it to the model's default).

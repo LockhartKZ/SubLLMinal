@@ -83,8 +83,8 @@ async function set(id: string, value: string): Promise<void> {
   await flush();
 }
 
-/** Start the app as a fresh launch with these saved settings. */
-async function boot(saved: Record<string, unknown> | undefined = { model: "m1" }): Promise<void> {
+/** Launch the app with these saved settings; null keeps what the last launch saved. */
+async function boot(saved: Record<string, unknown> | null = { model: "m1" }): Promise<void> {
   if (saved) tauri.store.set("app", saved);
   document.documentElement.innerHTML = html;
   vi.resetModules();
@@ -161,5 +161,17 @@ describe("provider requests", () => {
     click("cancelBtn");
     await vi.waitFor(() => expect(toastText()).toMatch(/^Cancelled/));
     expect(el("toast").classList.contains("error")).toBe(false);
+  });
+
+  it("leaves the temperature out when the field is empty, also after a restart", async () => {
+    await boot({ model: "m1", temperature: 0.7 }); // as an older version saved it
+    await openFile(SRT("hello"));
+    await translateFile();
+    expect(sent.at(-1)!.body.temperature).toBe(0.7);
+    await set("temperature", "");
+    await translateFile();
+    expect("temperature" in sent.at(-1)!.body).toBe(false);
+    await boot(null);
+    expect(el("temperature").value).toBe("");
   });
 });

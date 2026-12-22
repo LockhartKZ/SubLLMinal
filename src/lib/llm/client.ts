@@ -31,12 +31,12 @@ export interface LlmConfig {
   model: string;
   /** Optional — omit/blank for local servers. */
   apiKey?: string;
+  /** Not sent when unset. Newer Claude and GPT models refuse most values. */
   temperature?: number;
   maxTokens?: number;
   /**
-   * OpenAI-compatible reasoning/thinking effort (`"low" | "medium" | "high"`).
-   * Sent as `reasoning_effort` only when set; omit it to leave the model's
-   * default behaviour untouched. Servers that don't reason ignore the field.
+   * Sent as `reasoning_effort` when set. Models that refuse the field get the
+   * request again without it (see `refusedFields`).
    */
   reasoningEffort?: string;
   /** Per-request timeout. Default 120s. */
@@ -77,6 +77,13 @@ function joinUrl(baseUrl: string, path: string): string {
   return baseUrl.replace(/\/+$/, "") + path;
 }
 
+/**
+ * Optional fields a model answered 400 to, as `url|model|field`, so each is
+ * refused only once per session. Which models take them cannot be looked up.
+ */
+const refusedFields = new Set<string>();
+const OPTIONAL_FIELDS = ["temperature", "reasoning_effort"];
+
 export class LlmClient implements ChatBackend {
   constructor(
     private readonly cfg: LlmConfig,
@@ -99,7 +106,7 @@ export class LlmClient implements ChatBackend {
     init: RequestInit,
     timeoutMs: number,
     external?: AbortSignal,
-  ): Promise<{ res: Response; text: string }> {
+  ): Promise<string> {
     const ctl = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -139,24 +146,40 @@ export class LlmClient implements ChatBackend {
         res.status,
       );
     }
-    return { res, text };
+    return text;
   }
 
   async chat(messages: ChatMessage[], signal?: AbortSignal): Promise<string> {
-    const body = JSON.stringify({
+    const body: Record<string, unknown> = {
       model: this.cfg.model,
       messages,
-      temperature: this.cfg.temperature ?? 0.2,
+      temperature: this.cfg.temperature,
       stream: false,
-      ...(this.cfg.maxTokens ? { max_tokens: this.cfg.maxTokens } : {}),
-      ...(this.cfg.reasoningEffort ? { reasoning_effort: this.cfg.reasoningEffort } : {}),
-    });
-    const { text } = await this.request(
-      "/chat/completions",
-      { method: "POST", body },
-      this.cfg.timeoutMs ?? 120_000,
-      signal,
-    );
+      max_tokens: this.cfg.maxTokens,
+      reasoning_effort: this.cfg.reasoningEffort,
+    };
+    const refusedKey = (field: string) => `${this.cfg.baseUrl}|${this.cfg.model}|${field}`;
+    let text: string;
+    for (;;) {
+      // Setting a field to undefined leaves it out of the JSON.
+      for (const f of OPTIONAL_FIELDS) if (refusedFields.has(refusedKey(f))) body[f] = undefined;
+      try {
+        text = await this.request(
+          "/chat/completions",
+          { method: "POST", body: JSON.stringify(body) },
+          this.cfg.timeoutMs ?? 120_000,
+          signal,
+        );
+        break;
+      } catch (err) {
+        const refused =
+          err instanceof LlmError && (err.status === 400 || err.status === 422)
+            ? OPTIONAL_FIELDS.filter((f) => body[f] !== undefined && err.message.includes(f))
+            : [];
+        if (refused.length === 0) throw err;
+        for (const f of refused) refusedFields.add(refusedKey(f));
+      }
+    }
 
     let data: any;
     try {
@@ -173,7 +196,7 @@ export class LlmClient implements ChatBackend {
 
   /** List model ids exposed by the endpoint (`GET /models`). */
   async listModels(signal?: AbortSignal): Promise<string[]> {
-    const { text } = await this.request("/models", { method: "GET" }, 30_000, signal);
+    const text = await this.request("/models", { method: "GET" }, 30_000, signal);
     let data: any = null;
     try {
       data = JSON.parse(text);

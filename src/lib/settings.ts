@@ -12,7 +12,8 @@ export interface AppSettings {
   contextLines: number;
   /** Batches sent in parallel (1 = sequential; >1 mainly speeds up cloud endpoints). */
   parallelRequests: number;
-  temperature: number;
+  /** null = leave it out of the request (the model's own default). */
+  temperature: number | null;
   /** Seconds to wait for one reply; null = automatic (longer for local servers). */
   timeoutSec: number | null;
   /** Free-text notes about the material (genre, terminology, names) for the model. */

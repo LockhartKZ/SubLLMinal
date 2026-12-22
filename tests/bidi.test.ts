@@ -32,12 +32,14 @@ describe("fixRtlLine", () => {
     expect(fixRtlLine(`h1 مغطى`)).toBe(line(`${e("h1")} مغطى`));
   });
 
-  it("leaves a pure-RTL line untouched (no controls)", () => {
-    expect(fixRtlLine(`مرحبا بالعالم`)).toBe(`مرحبا بالعالم`);
-  });
+  it.each(["مرحبا بالعالم.", "- مرحبا!", "هل أنت بخير؟", "النقلة 30", "وصل عام 1999.", "..."])(
+    "wraps a line without Latin letters too, or players put its ends on the wrong side: %s",
+    (text) => expect(fixRtlLine(text)).toBe(line(text)),
+  );
 
-  it("leaves a line whose only non-RTL content is a bare number untouched", () => {
-    expect(fixRtlLine(`النقلة 30`)).toBe(`النقلة 30`);
+  it("leaves an empty line empty", () => {
+    expect(fixRtlLine("")).toBe("");
+    expect(fixRtlLine(" ⟦0⟧")).toBe(" ⟦0⟧");
   });
 
   it("is idempotent — re-applying does not stack embeddings", () => {
@@ -60,10 +62,14 @@ describe("fixRtlMasked — per visual line, respecting markup tokens", () => {
     // ⟦0⟧ = {\i1}, ⟦1⟧ = {\i0}: tags stay tokens, only h1 is pinned.
     const masked = `⟦0⟧الملكة إلى h1⟦1⟧`;
     const map = ["{\\i1}", "{\\i0}"];
-    expect(fixRtlMasked(masked, map)).toBe(line(`⟦0⟧الملكة إلى ${e("h1")}⟦1⟧`));
+    expect(fixRtlMasked(masked, map)).toBe(`⟦0⟧${line(`الملكة إلى ${e("h1")}`)}⟦1⟧`);
   });
 
-  it("leaves a pure-RTL cue completely untouched", () => {
-    expect(fixRtlMasked(`مرحبا بالعالم`, [])).toBe(`مرحبا بالعالم`);
+  it("keeps the marks inside the tags around each line, where ASS renderers need them", () => {
+    const masked = `⟦0⟧⟦1⟧مرحبا.⟦2⟧قال ⟦3⟧نعم⟦4⟧.⟦5⟧`;
+    const map = ["{\\an8}", "{\\i1}", "\\N", "{\\b1}", "{\\b0}", "{\\i0}"];
+    expect(fixRtlMasked(masked, map)).toBe(
+      `⟦0⟧⟦1⟧${line("مرحبا.")}⟦2⟧${line("قال ⟦3⟧نعم⟦4⟧.")}⟦5⟧`,
+    );
   });
 });

@@ -41,4 +41,4 @@ tauri-plugin-http = { version = "2", default-features = false, features = [
 tauri-plugin-opener = "2"
 # Automatic subtitle encoding detection (UTF-8/UTF-16 BOM, Windows-125x, etc.)
 encoding_rs = "0.8"
-chardetng = "0.1"
+chardetng = "1"

@@ -7,6 +7,8 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    // On Windows, watching an .exe while cargo writes it kills Vite with EBUSY.
+    watch: { ignored: ["**/src-tauri/**"] },
   },
   // Tauri expects a relative base and a predictable build target.
   build: {

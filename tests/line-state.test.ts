@@ -61,6 +61,30 @@ describe("replies that are not a translation", () => {
   });
 });
 
+describe("ASS drawings and karaoke", () => {
+  it.each([
+    ["{\\p1}m 0 0 l 100 0 100 100{\\p0}", false],
+    ["{\\an7\\pos(0,0)\\p2\\c&HFF&}m 0 0 b 1 1", false],
+    ["{\\k20}ka{\\k15}ra", false],
+    ["{\\an8}{\\kf32}ka", false],
+    ["{\\K40}ka", false],
+    ["{\\ko5}ka", false],
+    ["{\\pos(10,20)}Hello", true],
+    ["{\\p0}Hello", true],
+    ["{\\pbo5}Hello", true],
+    ["a \\k20 joke", true],
+  ])("%s is sent: %s", async (source, sent) => {
+    const cues = cuesOf(source, "Bye");
+    let prompt = "";
+    const backend: ChatBackend = {
+      chat: async (m) => ((prompt += m[1].content), "[[0]] ⟦0⟧Salut\n[[1]] Ciao"),
+    };
+    await run({ cues, backend, batchSize: 5 });
+    expect(prompt.includes("[[0]]")).toBe(sent);
+    if (!sent) expect(cues[0].text).toBe(source);
+  });
+});
+
 describe("context lines", () => {
   /** Answers `T<id>` once `ready(id)` resolves; records the context of each request by its first id. */
   const recorder = (ready = async (_id: number) => {}) => {

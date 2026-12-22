@@ -7,6 +7,7 @@ import {
   restoreTags,
   tagsIntact,
   hasTranslatableText,
+  isDrawingOrKaraoke,
   stripTokens,
   tokenRe,
 } from "../subtitle/tags";
@@ -147,8 +148,10 @@ export async function translateCues(params: TranslateParams): Promise<TranslateR
   const prepared: Prepared[] = cues.map((cue, index) => {
     // Translate from the immutable source (parsers always set it); `cue.text`
     // may already hold a previous translation or a manual edit.
-    const { masked, map } = maskTags(cue.source ?? cue.text);
-    return { index, cue, masked, map, translatable: hasTranslatableText(masked) };
+    const source = cue.source ?? cue.text;
+    const { masked, map } = maskTags(source);
+    const translatable = hasTranslatableText(masked) && !isDrawingOrKaraoke(source);
+    return { index, cue, masked, map, translatable };
   });
   const work = prepared.filter((p) => !only || only.has(p.cue));
   const translatables = work.filter((p) => p.translatable);
@@ -159,7 +162,7 @@ export async function translateCues(params: TranslateParams): Promise<TranslateR
 
   // A refine pass adds one unit of work per translatable line.
   const total = work.length + (params.refine ? translatables.length : 0);
-  // Lines with nothing to translate (music notes, numbers) are already "done".
+  // Lines with nothing to translate (music notes, numbers, drawings) are already "done".
   let done = work.length - translatables.length;
   params.onProgress?.(done, total);
   const tick = () => params.onProgress?.(++done, total);

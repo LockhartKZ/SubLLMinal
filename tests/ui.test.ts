@@ -330,6 +330,33 @@ describe("right-to-left targets", () => {
   });
 });
 
+describe("opening a file", () => {
+  it("says how many drawing and karaoke lines stay as they are", async () => {
+    await boot();
+    const line = (text: string) => `Dialogue: 0,0:00:01.00,0:00:02.00,D,,0,0,0,,${text}\n`;
+    await openFile(
+      `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n` +
+        line("Hello") + line("{\\p1}m 0 0 l 1 1") + line("{\\k20}ka"),
+      "C:/subs/a.ass",
+    );
+    expect(el("fileInfo").textContent).toBe("a.ass — 3 line(s) · ASS · 2 drawing or karaoke line(s) stay as they are");
+  });
+});
+
+describe("saving", () => {
+  it("suggests the source's folder and the language of the last run", async () => {
+    await boot({ model: "m1", targetLang: "ar" });
+    await openFile(SRT("Hello"), "C:/subs/movie.en.srt");
+    await translateFile();
+    await set("targetLang", "fr");
+    click("saveBtn");
+    await flush();
+    expect(tauri.saveDialog).toEqual([
+      { defaultPath: "C:/subs/movie.ar.srt", filters: [{ name: "Subtitles", extensions: ["srt"] }] },
+    ]);
+  });
+});
+
 describe("find & replace", () => {
   it("does not touch formatting tags", async () => {
     await boot({ model: "m1", targetLang: "fr" });

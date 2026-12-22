@@ -1,25 +1,30 @@
-import type { Cue, ParsedSubtitle } from "./types";
+import { splitLines, type Cue, type ParsedSubtitle } from "./types";
 
 /**
  * SubRip (.srt) parser/serializer.
  *
- * A block is: an index line, a `HH:MM:SS,mmm --> HH:MM:SS,mmm` timing line, and
- * one or more text lines. We keep the index and timing verbatim and expose only
- * the text (internal breaks as "\n") as a translatable cue.
+ * Cues are found by their `HH:MM:SS,mmm --> HH:MM:SS,mmm` line, not by position,
+ * because real files miss numbers or blank lines, or have too many. A cue's text
+ * runs from there to the next cue. Everything else (numbers, timing, the space
+ * between cues) stays as it was in the file.
  */
 
+const TIMING = /^\s*\d+\s*:[\d\s:.,]*-->\s*\d+\s*:/;
+const NUMBER = /^\s*\d+\s*$/;
+
 interface SrtBlock {
-  index: string;
-  timing: string;
   cue: Cue;
+  /** Position in `parts` of the timing line, and of the last line of text. */
+  timing: number;
+  last: number;
 }
 
-/** `HH:MM:SS,mmm` (or with a dot) -> milliseconds. */
+/** `HH:MM:SS,mmm` (or with a dot, or without hours) -> milliseconds. */
 function parseSrtTime(t: string): number | undefined {
-  const m = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/.exec(t.trim());
+  const m = /(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})/.exec(t);
   if (!m) return undefined;
   return (
-    Number(m[1]) * 3_600_000 +
+    Number(m[1] ?? 0) * 3_600_000 +
     Number(m[2]) * 60_000 +
     Number(m[3]) * 1_000 +
     Number(m[4].padEnd(3, "0"))
@@ -27,36 +32,41 @@ function parseSrtTime(t: string): number | undefined {
 }
 
 export function parseSrt(input: string): ParsedSubtitle {
-  const eol = input.includes("\r\n") ? "\r\n" : "\n";
-  const hasTrailingNewline = /\r?\n$/.test(input);
+  const parts = splitLines(input);
+  const timings: number[] = [];
+  for (let i = 0; i < parts.length; i += 2) if (TIMING.test(parts[i])) timings.push(i);
 
-  // Work in normalized "\n" space; restore `eol` on serialize.
-  const normalized = input.replace(/\r\n/g, "\n");
-  const body = normalized.replace(/\n+$/, ""); // strip trailing blank lines for parsing
-  const chunks = body.length ? body.split(/\n\n+/) : [];
+  const blocks = timings.map((timing, n): SrtBlock => {
+    const next = timings[n + 1];
+    // The next cue starts at its number, when it has one.
+    let last = next === undefined ? parts.length - 1 : next - 2;
+    if (next !== undefined && last > timing && NUMBER.test(parts[last])) last -= 2;
+    while (last > timing && !parts[last].trim()) last -= 2;
 
-  const blocks: SrtBlock[] = chunks.map((chunk, i) => {
-    const lines = chunk.split("\n");
-    const index = lines[0] ?? String(i + 1);
-    const timing = lines[1] ?? "";
-    const text = lines.slice(2).join("\n");
-    const [rawStart, rawEnd] = timing.split("-->");
-    const cue: Cue = { id: String(i), text, source: text };
-    const start = rawStart ? parseSrtTime(rawStart) : undefined;
-    const end = rawEnd ? parseSrtTime(rawEnd) : undefined;
+    const lines: string[] = [];
+    for (let i = timing + 2; i <= last; i += 2) lines.push(parts[i]);
+    const text = lines.join("\n");
+    const cue: Cue = { id: String(n), text, source: text };
+    const [start, end] = parts[timing].split("-->").map(parseSrtTime);
     if (start !== undefined) cue.start = start;
     if (end !== undefined) cue.end = end;
-    return { index, timing, cue };
+    return { cue, timing, last };
   });
 
   return {
     format: "srt",
     cues: blocks.map((b) => b.cue),
     serialize(): string {
-      const out = blocks
-        .map((b) => [b.index, b.timing, ...b.cue.text.split("\n")].join(eol))
-        .join(eol + eol);
-      return out + (hasTrailingNewline ? eol : "");
+      const out = [...parts];
+      for (const { cue, timing, last } of blocks) {
+        if (cue.text === cue.source) continue;
+        const eol = parts[timing + 1] ?? parts[1] ?? "\n";
+        // An empty line would end the cue and hide the text after it.
+        const lines = splitLines(cue.text).filter((line) => line.trim());
+        out.fill("", timing + 1, last + 1);
+        out[timing] += lines.map((line) => eol + line).join("");
+      }
+      return out.join("");
     },
   };
 }

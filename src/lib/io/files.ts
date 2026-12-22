@@ -2,6 +2,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import { formatFromName, type SubtitleFormat } from "../subtitle/types";
+import { LANGUAGES } from "../translate/languages";
 
 export interface LoadedFile {
   path: string;
@@ -45,22 +46,31 @@ export async function openSubtitle(): Promise<LoadedFile | null> {
   return loadPath(selected);
 }
 
-/** Suggest `name.<targetCode>.<ext>` next to the original. */
-export function defaultOutputName(srcName: string, targetCode: string, format: SubtitleFormat): string {
-  const dot = srcName.lastIndexOf(".");
-  const stem = dot > 0 ? srcName.slice(0, dot) : srcName;
-  return `${stem}.${targetCode}.${format}`;
+/** Whether a part of a file name is a language code: `en`, `eng`, `pt-BR`. */
+function isLanguageCode(part: string): boolean {
+  if (!/^[a-z]{2,3}(?:[-_][a-z\d]{2,4})?$/i.test(part)) return false;
+  // Canonical form: `eng` and `fre` become `en` and `fr`. "No" in a title is no code.
+  const primary = Intl.getCanonicalLocales(part.slice(0, 3).replace(/[-_]/, ""))[0];
+  return /^[a-z]/.test(part) && LANGUAGES.some((l) => l.code === primary);
+}
+
+/** `movie.en.srt` -> `movie.<language>.srt`, beside the original. */
+export function defaultOutputPath(srcPath: string, language: string): string {
+  const name = baseName(srcPath);
+  const parts = name.split(".");
+  const extension = parts.pop();
+  if (parts.length > 1 && isLanguageCode(parts[parts.length - 1])) parts.pop();
+  const suggested = [...parts, language, extension].join(".");
+  // Never suggest writing over the file that is being translated.
+  const output = suggested === name ? `${name.slice(0, -extension!.length)}${language}.${extension}` : suggested;
+  return srcPath.slice(0, srcPath.length - name.length) + output;
 }
 
 /** Show the native save dialog (UTF-8) and write the file. Returns the path. */
-export async function saveSubtitle(
-  defaultName: string,
-  content: string,
-  format: SubtitleFormat,
-): Promise<string | null> {
+export async function saveSubtitle(defaultPath: string, content: string): Promise<string | null> {
   const path = await save({
-    defaultPath: defaultName,
-    filters: [{ name: "Subtitles", extensions: [format] }],
+    defaultPath,
+    filters: [{ name: "Subtitles", extensions: [defaultPath.split(".").pop()!] }],
   });
   if (!path) return null;
   await writeText(path, content);

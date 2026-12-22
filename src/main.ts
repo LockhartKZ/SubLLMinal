@@ -14,7 +14,7 @@ import {
   type LlmConfig,
 } from "./lib/llm/client";
 import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
-import { BIDI_CONTROLS, replaceInText } from "./lib/subtitle/tags";
+import { BIDI_CONTROLS, isDrawingOrKaraoke, replaceInText } from "./lib/subtitle/tags";
 import { fixRtlText } from "./lib/translate/bidi";
 import { translateCues } from "./lib/translate/engine";
 import { parseGlossary } from "./lib/translate/glossary";
@@ -30,7 +30,7 @@ import {
   openSubtitle,
   loadPath,
   saveSubtitle,
-  defaultOutputName,
+  defaultOutputPath,
   revealInFolder,
   type LoadedFile,
 } from "./lib/io/files";
@@ -442,8 +442,10 @@ function handleLoaded(file: LoadedFile): void {
   loaded = file;
   parsed = parseSubtitle(file.content, file.format);
   runLang = null;
+  const skipped = parsed.cues.filter((c) => isDrawingOrKaraoke(c.text)).length;
   el("fileInfo").textContent =
-    `${file.name} — ${parsed.cues.length} line(s) · ${file.format.toUpperCase()}`;
+    `${file.name} — ${parsed.cues.length} line(s) · ${file.format.toUpperCase()}` +
+    (skipped ? ` · ${skipped} drawing or karaoke line(s) stay as they are` : "");
   renderPreview(parsed);
   btn("translateBtn").disabled = parsed.cues.length === 0;
   btn("saveBtn").disabled = true;
@@ -494,7 +496,7 @@ function renderPreview(p: ParsedSubtitle): void {
     trans.className = "cell trans";
     const txt = document.createElement("div");
     txt.className = "txt";
-    txt.contentEditable = "true";
+    txt.contentEditable = "plaintext-only"; // no pasted formatting
     txt.addEventListener("blur", () => {
       const edited = txt.innerText.replace(/\n+$/, "");
       if (edited !== shownText(cue)) setUserText(cue, edited);
@@ -596,7 +598,7 @@ function setBusy(busy: boolean): void {
   if (busy) el("progressWrap").hidden = false;
   const body = el("previewBody");
   body.querySelectorAll<HTMLButtonElement>(".retrans").forEach((b) => (b.disabled = busy));
-  body.querySelectorAll<HTMLElement>(".txt").forEach((t) => (t.contentEditable = busy ? "false" : "true"));
+  body.querySelectorAll<HTMLElement>(".txt").forEach((t) => (t.contentEditable = busy ? "false" : "plaintext-only"));
 }
 
 async function browse(): Promise<void> {
@@ -779,8 +781,7 @@ function replaceAll(): void {
 async function saveFile(): Promise<void> {
   if (!parsed || !loaded) return;
   try {
-    const name = defaultOutputName(loaded.name, settings.targetLang, parsed.format);
-    const path = await saveSubtitle(name, parsed.serialize(), parsed.format);
+    const path = await saveSubtitle(defaultOutputPath(loaded.path, outputLang()), parsed.serialize());
     if (path) {
       lastSavedPath = path;
       btn("openFolderBtn").disabled = false;

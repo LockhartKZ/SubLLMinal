@@ -47,6 +47,81 @@ describe("srt", () => {
   });
 });
 
+/** What a translated file looks like when it is opened again. */
+const reread = (p: ReturnType<typeof parseSrt>) => parseSrt(p.serialize()).cues.map((c) => c.text);
+const T = (n: number) => `00:00:0${n},000 --> 00:00:0${n + 1},000`;
+
+describe("srt variants", () => {
+  const lineOf = (s: string) => s.split("\n");
+  const usual = `1\n${T(1)}\nHello\nthere\n\n2\n${T(2)}\nBye\n`;
+  it.each([
+    ["a blank line at the end", `${usual}\n`, ["Hello\nthere", "Bye"]],
+    ["no line ending at the end", usual.trimEnd(), ["Hello\nthere", "Bye"]],
+    ["two blank lines between cues", usual.replace("\n\n", "\n\n\n"), ["Hello\nthere", "Bye"]],
+    ["a separator line with a space", usual.replace("\n\n", "\n \n"), ["Hello\nthere", "Bye"]],
+    ["a blank line first", `\n${usual}`, ["Hello\nthere", "Bye"]],
+    ["no cue numbers", `${T(1)}\nHello\n\n${T(2)}\nBye\nnow\n`, ["Hello", "Bye\nnow"]],
+    ["a blank line inside a cue", `1\n${T(1)}\nHello\n\nsecond half\n\n2\n${T(2)}\nBye\n`, ["Hello\n\nsecond half", "Bye"]],
+    ["no blank line between cues", `1\n${T(1)}\nHello\n2\n${T(2)}\nBye`, ["Hello", "Bye"]],
+    ["an empty cue", `1\n${T(1)}\n\n2\n${T(2)}\nBye\n`, ["", "Bye"]],
+    ["a number as text", `1\n${T(1)}\n1984\n\n2\n${T(2)}\n1985\n`, ["1984", "1985"]],
+    ["an arrow in the text", `1\n${T(1)}\nA --> B\n\n2\n${T(2)}\nBye\n`, ["A --> B", "Bye"]],
+    ["position data after the time", `1\n${T(1)} X1:40 X2:600\nHello\n\n2\n${T(2)}\nBye\n`, ["Hello", "Bye"]],
+    ["Windows line endings", usual.replace(/\n/g, "\r\n"), ["Hello\nthere", "Bye"]],
+    ["old Mac line endings", usual.replace(/\n/g, "\r"), ["Hello\nthere", "Bye"]],
+    ["doubled line endings", usual.replace(/\n/g, "\r\r\n"), ["Hello\nthere", "Bye"]],
+    ["mixed line endings", usual.replace("\n\n", "\r\n\r\n"), ["Hello\nthere", "Bye"]],
+    ["nothing", "", []],
+    ["no cues", "just\n\ntext", []],
+  ])("%s", (_name, input, texts) => {
+    const p = parseSrt(input);
+    expect(p.cues.map((c) => c.text)).toEqual(texts);
+    expect(p.serialize()).toBe(input);
+
+    // Translated: the same cues and times come back.
+    p.cues.forEach((c, i) => (c.text = `T${i}`));
+    expect(reread(p)).toEqual(texts.map((_, i) => `T${i}`));
+    expect(p.serialize().match(/-->/g)?.length ?? 0).toBe(input.match(/:\d\d,\d+ -->/g)?.length ?? 0);
+  });
+
+  it("changes nothing but the text of a translated cue", () => {
+    const input = `\r\n1\r\n${T(1)}\r\nHello\r\nthere\r\n \r\n\r\n2\r\n${T(2)}\r\nBye\r\n\r\n`;
+    const p = parseSrt(input);
+    p.cues[0].text = "Bonjour\ntoi";
+    expect(p.serialize()).toBe(input.replace("Hello\r\nthere", "Bonjour\r\ntoi"));
+  });
+
+  it.each(["\nBonjour toi", "Bonjour\n\ntoi", "Bonjour\n \ntoi\n"])(
+    "never writes an empty line inside a cue: %j",
+    (text) => {
+      const p = parseSrt(usual);
+      p.cues[0].text = text;
+      expect(reread(p)).toEqual([lineOf(text).filter((l) => l.trim()).join("\n"), "Bye"]);
+    },
+  );
+
+  it("can empty a cue, and fill an empty one", () => {
+    const p = parseSrt(`1\n${T(1)}\n\n2\n${T(2)}\nBye\n`);
+    p.cues[0].text = "Bonjour";
+    p.cues[1].text = "";
+    expect(p.serialize()).toBe(`1\n${T(1)}\nBonjour\n\n2\n${T(2)}\n`);
+  });
+});
+
+describe("ass line endings", () => {
+  const src = `${fixture("sample.ass")}\n\n`;
+  it.each([["\r\n"], ["\r"], ["\r\r\n"]])("%j: same cues, same bytes", (eol) => {
+    const input = src.replace(/\n/g, eol);
+    const p = parseAss(input);
+    expect(p.cues.map((c) => c.text)).toEqual(parseAss(src).cues.map((c) => c.text));
+    expect(p.serialize()).toBe(input);
+  });
+  it("mixed", () => {
+    const input = src.replace("\n", "\r\n");
+    expect(parseAss(input).serialize()).toBe(input);
+  });
+});
+
 describe("ass", () => {
   it("round-trips an unchanged file byte-for-byte", () => {
     const src = fixture("sample.ass");
@@ -67,6 +142,12 @@ describe("ass", () => {
     expect(p.cues[0].end).toBe(4000);
     expect(p.cues[1].start).toBe(5000);
     expect(p.cues[1].end).toBe(8500);
+  });
+
+  it("writes a line break typed by the user as \\N", () => {
+    const p = parseAss(fixture("sample.ass"));
+    p.cues[0].text = "Bonjour\ntoi";
+    expect(parseAss(p.serialize()).cues.map((c) => c.text)).toEqual(["Bonjour\\Ntoi", p.cues[1].text]);
   });
 
   it("keeps headers/styles/comments after translation", () => {

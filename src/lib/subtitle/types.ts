@@ -37,13 +37,21 @@ export interface Cue {
  * serializer that rebuilds the file from the cues' *current* text.
  *
  * Invariant: if no cue text is changed, `serialize()` reproduces the original
- * input byte-for-byte (for well-formed input). Everything that is not a cue —
+ * input exactly, also for damaged files. Everything that is not a cue —
  * timestamps, indices, ASS headers/styles, Comment lines — is preserved exactly.
  */
 export interface ParsedSubtitle {
   format: SubtitleFormat;
   cues: Cue[];
   serialize(): string;
+}
+
+/**
+ * Split into lines and keep the line endings: [line, ending, line, ending, …, line].
+ * `\r\r\n` is one ending, left by tools that converted a file twice.
+ */
+export function splitLines(text: string): string[] {
+  return text.split(/(\r+\n|\r|\n)/);
 }
 
 /** Detect the format from a file name/extension. */

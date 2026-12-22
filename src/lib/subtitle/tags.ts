@@ -232,3 +232,8 @@ export function stripTokens(masked: string): string {
 export function hasTranslatableText(masked: string): boolean {
   return /\p{L}/u.test(masked);
 }
+
+/** ASS vector shapes (`\p1`) and karaoke syllables (`\k20`): no model can translate these. */
+export function isDrawingOrKaraoke(text: string): boolean {
+  return /\{[^}]*\\(?:p[1-9]|[kK][fot]?\d)/.test(text);
+}

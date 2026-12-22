@@ -32,9 +32,11 @@ import {
   visibleOptions,
 } from "./lib/ui/modelPicker";
 
-// The plugin-http fetch runs in the Rust layer (no CORS); its types are close
-// enough to the DOM fetch for our use.
-const transport = tauriFetch as unknown as FetchLike;
+// The plugin-http fetch runs in the Rust layer (no CORS). It adds the page's
+// Origin to every request, which Ollama on Windows and Anthropic refuse; an
+// empty Origin makes it send none (needs its `unsafe-headers` feature).
+const transport: FetchLike = (input, init) =>
+  tauriFetch(input, { ...init, headers: { ...(init?.headers as Record<string, string>), Origin: "" } });
 
 let settings: AppSettings;
 let loaded: LoadedFile | null = null;

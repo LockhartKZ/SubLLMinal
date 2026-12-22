@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+/**
+ * Runs the real `main.ts` against the real `index.html`, with only the Tauri
+ * layer (network, dialogs, store, file commands, drag-and-drop) replaced.
+ */
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+type Handler = (url: string, body: any, init: RequestInit) => Response | Promise<Response>;
+interface Sent { url: string; headers: Record<string, string>; body: any }
+
+const tauri = vi.hoisted(() => ({
+  store: new Map<string, unknown>(),
+  files: new Map<string, string>(),
+  written: [] as { path: string; contents: string }[],
+  saveDialog: [] as any[],
+  openPath: null as string | null,
+  drop: null as null | ((e: any) => Promise<void> | void),
+  fetch: null as unknown as (url: string, init: RequestInit) => Promise<Response>,
+}));
+
+vi.mock("@tauri-apps/plugin-http", () => ({
+  fetch: (url: string, init: RequestInit) => tauri.fetch(url, init),
+}));
+vi.mock("@tauri-apps/plugin-store", () => ({
+  load: async () => ({
+    get: async (k: string) => structuredClone(tauri.store.get(k)),
+    set: async (k: string, v: unknown) => void tauri.store.set(k, structuredClone(v)),
+    save: async () => {},
+  }),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: async () => tauri.openPath,
+  save: async (opts: any) => (tauri.saveDialog.push(opts), opts.defaultPath),
+}));
+vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: async () => {} }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string, args: any) => {
+    if (cmd === "read_text_file") {
+      const text = tauri.files.get(args.path);
+      if (text === undefined) throw `Could not read ${args.path}`;
+      return text;
+    }
+    if (cmd === "write_text_file") return void tauri.written.push(args);
+    throw new Error(`unexpected command ${cmd}`);
+  },
+}));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: async (h: any) => void (tauri.drop = h) }),
+}));
+
+const html = readFileSync("index.html", "utf8").replace(/<script[\s\S]*?<\/script>/, "");
+let sent: Sent[] = [];
+let undo: (() => void)[] = [];
+
+const json = (body: unknown, init?: ResponseInit) => new Response(JSON.stringify(body), init);
+const models = (...ids: string[]) => json({ data: ids.map((id) => ({ id })) });
+const chat = (content: string) => json({ choices: [{ message: { content }, finish_reason: "stop" }] });
+/** The `[[id]] text` lines of a request, each run through `f`. */
+const translate = (body: any, f: (s: string) => string) =>
+  chat(
+    [...body.messages.at(-1).content.matchAll(/^\[\[(\d+)\]\] (.*)$/gm)]
+      .map((m: RegExpMatchArray) => `[[${m[1]}]] ${f(m[2])}`)
+      .join("\n"),
+  );
+const echoServer: Handler = (url, body) =>
+  url.endsWith("/models") ? models("m1") : translate(body, (s) => s.toUpperCase());
+
+function serve(handler: Handler): void {
+  tauri.fetch = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body as string) : undefined;
+    sent.push({ url: String(url), headers: { ...(init.headers as Record<string, string>) }, body });
+    return handler(String(url), body, init);
+  };
+}
+
+const el = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as unknown as T;
+const flush = () => new Promise((r) => setTimeout(r, 0));
+async function set(id: string, value: string): Promise<void> {
+  el(id).value = value;
+  el(id).dispatchEvent(new Event("input", { bubbles: true }));
+  el(id).dispatchEvent(new Event("change", { bubbles: true }));
+  await flush();
+}
+
+/** Start the app as a fresh launch with these saved settings. */
+async function boot(saved: Record<string, unknown> | undefined = { model: "m1" }): Promise<void> {
+  if (saved) tauri.store.set("app", saved);
+  document.documentElement.innerHTML = html;
+  vi.resetModules();
+  tauri.drop = null;
+  await import("../src/main");
+  await vi.waitFor(() => expect(tauri.drop).not.toBeNull());
+  await flush();
+}
+
+beforeEach(() => {
+  tauri.store.clear();
+  tauri.files.clear();
+  tauri.written.length = 0;
+  tauri.saveDialog.length = 0;
+  sent = [];
+  serve(echoServer);
+  // Each boot adds listeners to the one shared document: remove them afterwards.
+  for (const target of [document, window]) {
+    const add = target.addEventListener.bind(target);
+    vi.spyOn(target, "addEventListener").mockImplementation((...args: any[]) => {
+      (add as any)(...args);
+      undo.push(() => (target.removeEventListener as any)(...args));
+    });
+  }
+});
+afterEach(() => {
+  undo.forEach((f) => f());
+  undo = [];
+  vi.restoreAllMocks();
+});
+
+describe("provider requests", () => {
+  it("sends an empty Origin, which makes plugin-http remove the header", async () => {
+    await boot();
+    await set("baseUrl", "http://localhost:9/v1");
+    expect(sent.length).toBeGreaterThan(1);
+    for (const r of sent) expect(r.headers.Origin).toBe("");
+  });
+});

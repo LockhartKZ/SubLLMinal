@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "SubLLMinal",
-  "version": "0.3.0",
+  "version": "../package.json",
   "identifier": "com.omer.subllminal",
   "build": {
     "frontendDist": "../dist",
@@ -38,10 +38,8 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "12.0"
-    },
-    "android": {
-      "debugApplicationIdSuffix": ".debug"
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-"
     }
   }
 }

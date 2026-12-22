@@ -62,7 +62,6 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "log",
- "serde",
  "serde_json",
  "tauri",
  "tauri-build",

@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "script": "node --input-type=module -e \"import { runnerImport } from 'vite'; await runnerImport(process.argv[1])\"",
     "tauri": "tauri"
   },
   "dependencies": {

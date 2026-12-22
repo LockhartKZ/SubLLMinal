@@ -1,5 +1,5 @@
 // Manual end-to-end check against a real local LLM. Run with:
-//   npx vite-node scripts/live-translate.ts
+//   npm run script scripts/live-translate.ts
 // Env overrides: LLM_URL, LLM_MODEL, TARGET
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseSrt } from "../src/lib/subtitle/srt";

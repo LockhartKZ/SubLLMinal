@@ -15,26 +15,33 @@ requests** against `main` — please don't commit directly to `main`.
    ```bash
    npm install
    npm run typecheck   # tsc --noEmit
-   npm test            # Vitest unit tests
+   npm test            # Vitest unit tests, and the real UI in jsdom
    ```
-4. Push and open a PR. The [CI workflow](.github/workflows/ci.yml) runs typecheck +
-   tests on every PR; they must pass before merge.
+   and, if you changed anything in `src-tauri`:
+   ```bash
+   cd src-tauri
+   cargo test
+   cargo clippy --all-targets -- -D warnings
+   ```
+4. Push and open a PR. The [CI workflow](.github/workflows/ci.yml) runs all of these and a
+   dependency audit on every PR; they must pass before merge.
 5. Fill in the PR template, especially the **engine invariants** checklist.
 
 ## Ground rules
 
 - **Preserve the engine invariants** that must never break: the parse → serialize
-  round-trip of an unchanged file is byte-identical; styling/markup is preserved via
+  round-trip of an unchanged file is identical, also for odd or damaged files; styling/markup is preserved via
   placeholder masking; batches stay aligned by their line ids; RTL text keeps its
   logical order (never reversed); output is always UTF-8.
-- **Never commit secrets.** The LLM API key is kept in memory only and is never
+- **Never commit secrets.** LLM API keys are kept in memory only and are never
   persisted or committed. `.env*` files are gitignored.
 - **Add tests** for any change to parsing, masking, batching, or the alignment engine.
+- **No regex lookbehind** (`(?<=`, `(?<!`) in `src/`: the app would not start on older macOS.
 - Match the surrounding code style — vanilla TypeScript, no framework.
 
 ## Reporting issues
 
-Open a GitHub issue with the subtitle format (`.srt`/`.ass`), the LLM endpoint/model
+Open a GitHub issue with the subtitle format (`.srt`/`.ass`/`.ssa`), the LLM endpoint/model
 you used, and steps to reproduce. A small sample file that triggers the problem helps a lot.
 
 **Found a security issue?** Please don't open a public issue — follow

@@ -1,6 +1,6 @@
 // Diagnostic: dump the EXACT logical codepoint order the model emits for chess
 // lines, with no bidi processing, so we can tell a model mis-placement from a
-// renderer bidi reorder.  Run: npx vite-node scripts/diag-rtl.ts
+// renderer bidi reorder.  Run: npm run script scripts/diag-rtl.ts
 import { LlmClient } from "../src/lib/llm/client";
 
 const baseUrl = process.env.LLM_URL ?? "http://127.0.0.1:1234/v1";

@@ -1,4 +1,4 @@
-import { isTransientLlmError, type ChatBackend, type ChatMessage } from "../llm/client";
+import { LlmError, isTransientLlmError, type ChatBackend, type ChatMessage } from "../llm/client";
 import type { Cue } from "../subtitle/types";
 import {
   maskTags,
@@ -39,7 +39,7 @@ export interface TranslateParams {
   concurrency?: number;
   /**
    * Base delay between transient-error retries (network/timeout/429/5xx),
-   * default 1000ms; grows linearly per attempt. Tests pass 0.
+   * default 1000ms; doubles per attempt. Tests pass 0.
    */
   retryDelayMs?: number;
   /** Free-text background about the material, injected into the system prompt. */
@@ -109,17 +109,38 @@ export async function translateCues(params: TranslateParams): Promise<void> {
     if (params.signal?.aborted) throw new DOMException("Translation cancelled", "AbortError");
   };
 
+  /** Resolves after `ms`, or at once when the run is cancelled. */
+  const pause = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        params.signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      params.signal?.addEventListener("abort", done);
+    });
+
   // One network blip or 429 must not kill a long run: retry transient errors
-  // a couple of times with a short growing delay, then give up for real.
-  const chat = async (messages: ChatMessage[]): Promise<string> => {
+  // with a growing delay, then give up for real. A batch that timed out is not
+  // retried here: it would time out again, so `processBatch` halves it.
+  const chat = async (messages: ChatMessage[], lines: number): Promise<string> => {
     for (let attempt = 0; ; attempt++) {
       try {
         return await backend.chat(messages, params.signal);
       } catch (err) {
-        if (attempt >= TRANSIENT_RETRIES || !isTransientLlmError(err) || params.signal?.aborted) {
+        ensureNotAborted();
+        const { status, retryAfterMs } = err as LlmError;
+        const wait = retryAfterMs ?? retryDelayMs * 2 ** attempt;
+        if (
+          attempt >= (status === 429 ? RATE_LIMIT_RETRIES : TRANSIENT_RETRIES) ||
+          !isTransientLlmError(err) ||
+          (isTimeout(err) && lines > 1) ||
+          wait > MAX_WAIT_MS
+        ) {
           throw err;
         }
-        await new Promise((r) => setTimeout(r, retryDelayMs * (attempt + 1)));
+        await pause(wait);
         ensureNotAborted();
       }
     }
@@ -142,19 +163,17 @@ export async function translateCues(params: TranslateParams): Promise<void> {
     params.onProgress?.(done, total);
   };
 
-  // Translate a group; commit the good ones, return the ids still unresolved.
-  const runGroup = async (items: Prepared[], strict: boolean): Promise<Set<string>> => {
+  // Translate a group; commit the good ones, return the lines still unresolved.
+  const runGroup = async (items: Prepared[], strict: boolean): Promise<Prepared[]> => {
     const batch: BatchLine[] = items.map((p) => ({ id: p.cue.id, masked: p.masked }));
     const messages = buildMessages(sourceName, targetName, batch, context.slice(-contextLines), strict, params.contextNote, params.glossary, tone);
-    const reply = await chat(messages);
-    const map = parseTranslations(reply);
-    const failed = new Set<string>();
-    for (const p of items) {
+    const map = parseTranslations(await chat(messages, items.length));
+    return items.filter((p) => {
       const cand = map.get(p.cue.id);
-      if (cand !== undefined && sameTokens(p.masked, cand)) commit(p, cand);
-      else failed.add(p.cue.id);
-    }
-    return failed;
+      if (cand === undefined || !sameTokens(p.masked, cand)) return true;
+      commit(p, cand);
+      return false;
+    });
   };
 
   // Final guarantee: one line at a time, reconciling tokens so it always completes.
@@ -169,22 +188,26 @@ export async function translateCues(params: TranslateParams): Promise<void> {
       params.glossary,
       tone,
     );
-    const reply = await chat(messages);
+    const reply = await chat(messages, 1);
     const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply);
     commit(p, sameTokens(p.masked, parsed) ? parsed : reconcileTokens(p.masked, parsed));
   };
 
   const processBatch = async (slice: Prepared[]): Promise<void> => {
-    ensureNotAborted();
-    let failed = await runGroup(slice, false);
-
-    for (let attempt = 0; attempt < maxRetries && failed.size > 0; attempt++) {
-      ensureNotAborted();
-      const retryItems = slice.filter((p) => failed.has(p.cue.id));
-      failed = await runGroup(retryItems, true);
+    let todo = slice;
+    try {
+      for (let attempt = 0; attempt <= maxRetries && todo.length > 0; attempt++) {
+        ensureNotAborted();
+        todo = await runGroup(todo, attempt > 0);
+      }
+    } catch (err) {
+      if (!isTimeout(err) || todo.length < 2) throw err;
+      const half = Math.ceil(todo.length / 2);
+      await processBatch(todo.slice(0, half));
+      await processBatch(todo.slice(half));
+      return;
     }
-
-    for (const p of slice.filter((p) => failed.has(p.cue.id))) {
+    for (const p of todo) {
       ensureNotAborted();
       await translateSingle(p);
     }
@@ -218,7 +241,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
 
     let map: Map<string, string> | null = null;
     try {
-      map = parseTranslations(await chat(messages));
+      map = parseTranslations(await chat(messages, slice.length));
     } catch (err) {
       if (params.signal?.aborted) throw err;
       // A flaky refine call must not discard good drafts: keep them, move on.
@@ -237,8 +260,14 @@ export async function translateCues(params: TranslateParams): Promise<void> {
   }
 }
 
-/** Attempts beyond the first for a transient (network/timeout/429/5xx) error. */
+/** Attempts beyond the first for a transient (network/timeout/5xx) error. */
 const TRANSIENT_RETRIES = 2;
+/** Rate limits usually reset within a minute: 1+2+4+8+16+32 s covers that. */
+const RATE_LIMIT_RETRIES = 6;
+/** A server that asks for more than this has run out of quota, not of breath. */
+const MAX_WAIT_MS = 120_000;
+
+const isTimeout = (err: unknown) => err instanceof LlmError && err.kind === "timeout";
 
 /**
  * Run `jobs` async tasks with at most `limit` in flight. The first failure

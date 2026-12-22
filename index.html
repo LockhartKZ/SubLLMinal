@@ -38,6 +38,7 @@
           </label>
           <label>Base URL
             <input id="baseUrl" type="text" spellcheck="false" placeholder="http://localhost:1234/v1" />
+            <small id="keyWarning" class="warn" role="status" hidden>Your API key is sent unencrypted to this address. Use https:// if the server supports it.</small>
           </label>
           <label>Model
             <span class="model-row">
@@ -55,8 +56,11 @@
           <label>API key <span class="muted">(optional, local servers ignore it)</span>
             <input id="apiKey" type="password" autocomplete="off" />
           </label>
-          <label>Temperature
+          <label>Temperature <span class="muted">(empty = the model's default)</span>
             <input id="temperature" type="number" min="0" max="1" step="0.1" />
+          </label>
+          <label>Timeout <span class="muted">(seconds to wait for one reply)</span>
+            <input id="timeoutSec" type="number" min="5" max="3600" placeholder="automatic: 120 cloud, 600 local" />
           </label>
         </div>
         <div class="row">

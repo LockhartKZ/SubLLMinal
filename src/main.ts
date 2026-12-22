@@ -3,7 +3,16 @@ import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 
 import { parseSubtitle, type ParsedSubtitle } from "./lib/subtitle";
 import type { Cue } from "./lib/subtitle/types";
-import { LlmClient, LlmError, reasoningEffortFor, type FetchLike, type LlmConfig } from "./lib/llm/client";
+import {
+  INVALID_BASE_URL,
+  LlmClient,
+  LlmError,
+  normalizeBaseUrl,
+  reasoningEffortFor,
+  sendsKeyInClear,
+  type FetchLike,
+  type LlmConfig,
+} from "./lib/llm/client";
 import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
 import { translateCues } from "./lib/translate/engine";
 import { parseGlossary } from "./lib/translate/glossary";
@@ -32,9 +41,11 @@ import {
   visibleOptions,
 } from "./lib/ui/modelPicker";
 
-// The plugin-http fetch runs in the Rust layer (no CORS); its types are close
-// enough to the DOM fetch for our use.
-const transport = tauriFetch as unknown as FetchLike;
+// The plugin-http fetch runs in the Rust layer (no CORS). It adds the page's
+// Origin to every request, which Ollama on Windows and Anthropic refuse; an
+// empty Origin makes it send none (needs its `unsafe-headers` feature).
+const transport: FetchLike = (input, init) =>
+  tauriFetch(input, { ...init, headers: { ...(init?.headers as Record<string, string>), Origin: "" } });
 
 let settings: AppSettings;
 let loaded: LoadedFile | null = null;
@@ -150,9 +161,8 @@ function modelMenuOpen(): boolean {
 function fillModels(models: string[]): void {
   modelOptions = filterModels(models, ""); // dedupe, keep order
   const input = modelInput();
-  // Auto-pick when the field is empty or holds a model the current endpoint
-  // doesn't serve (e.g. a stale id left over from a different server).
-  if (modelOptions.length > 0 && !modelOptions.includes(input.value)) {
+  // Auto-pick only into an empty field: a typed or remembered model stays.
+  if (modelOptions.length > 0 && !input.value) {
     input.value = modelOptions[0];
     settings.model = modelOptions[0];
     void saveSettings(settings);
@@ -180,7 +190,10 @@ function canDiscoverModels(): boolean {
 
 /** Auto-probe if allowed; otherwise clear stale models and prompt for a key. */
 function discoverModelsIfAllowed(): void {
-  if (canDiscoverModels()) {
+  if (!settings.baseUrl) {
+    clearModels();
+    setConn("unknown", "Enter the server's Base URL.");
+  } else if (canDiscoverModels()) {
     void testConnection();
   } else {
     clearModels();
@@ -300,7 +313,8 @@ function applySettings(s: AppSettings): void {
   el<HTMLInputElement>("batchSize").value = String(s.batchSize);
   el<HTMLInputElement>("contextLines").value = String(s.contextLines);
   el<HTMLInputElement>("parallelRequests").value = String(s.parallelRequests);
-  el<HTMLInputElement>("temperature").value = String(s.temperature);
+  el<HTMLInputElement>("temperature").value = String(s.temperature ?? "");
+  el<HTMLInputElement>("timeoutSec").value = String(s.timeoutSec ?? "");
   el<HTMLTextAreaElement>("contextNote").value = s.contextNote;
   el<HTMLTextAreaElement>("glossary").value = s.glossary;
   el<HTMLSelectElement>("tone").value = s.tone;
@@ -311,14 +325,16 @@ function applySettings(s: AppSettings): void {
 }
 
 /** Read the form fields (everything except programmatic state like recentFiles). */
-function gatherSettings(): Omit<AppSettings, "recentFiles"> {
+function gatherSettings(): Omit<AppSettings, "recentFiles" | "endpoints"> {
   const int = (id: string, def: number) => {
     const n = parseInt(el<HTMLInputElement>(id).value, 10);
     return Number.isFinite(n) ? n : def;
   };
+  const baseUrl = el<HTMLInputElement>("baseUrl").value.trim();
+  const temperature = parseFloat(el<HTMLInputElement>("temperature").value);
   return {
     presetId: el<HTMLSelectElement>("preset").value,
-    baseUrl: el<HTMLInputElement>("baseUrl").value.trim(),
+    baseUrl: normalizeBaseUrl(baseUrl) ?? baseUrl,
     model: el<HTMLInputElement>("model").value.trim(),
     apiKey: el<HTMLInputElement>("apiKey").value,
     sourceLang: el<HTMLSelectElement>("sourceLang").value,
@@ -326,7 +342,8 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
     batchSize: int("batchSize", 10),
     contextLines: int("contextLines", 6),
     parallelRequests: Math.max(1, int("parallelRequests", 1)),
-    temperature: parseFloat(el<HTMLInputElement>("temperature").value) || 0,
+    temperature: Number.isFinite(temperature) ? temperature : null,
+    timeoutSec: int("timeoutSec", 0) || null,
     contextNote: el<HTMLTextAreaElement>("contextNote").value,
     glossary: el<HTMLTextAreaElement>("glossary").value,
     tone: el<HTMLSelectElement>("tone").value,
@@ -335,17 +352,42 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
   };
 }
 
+/** Scheme, host and port; "" when there is no usable address. */
+function originOf(baseUrl: string): string {
+  const url = normalizeBaseUrl(baseUrl);
+  return url ? new URL(url).origin : "";
+}
+
 function persist(): void {
-  settings = { ...settings, ...gatherSettings() };
+  const next = gatherSettings();
+  const was = originOf(settings.baseUrl);
+  if (
+    next.apiKey &&
+    next.apiKey === settings.apiKey &&
+    next.presetId === settings.presetId &&
+    was &&
+    originOf(next.baseUrl) !== was
+  ) {
+    next.apiKey = el<HTMLInputElement>("apiKey").value = "";
+    toast("API key cleared: it was for another server.");
+  }
+  settings = { ...settings, ...next };
   void saveSettings(settings);
+  updateKeyWarning();
+}
+
+function updateKeyWarning(): void {
+  el("keyWarning").hidden = !(settings.apiKey && sendsKeyInClear(settings.baseUrl));
 }
 
 function currentConfig(): LlmConfig {
+  const cloud = ENDPOINT_PRESETS.find((p) => p.id === settings.presetId)?.category === "cloud";
   return {
     baseUrl: settings.baseUrl,
     model: settings.model,
     apiKey: settings.apiKey.trim() || undefined,
-    temperature: settings.temperature,
+    temperature: settings.temperature ?? undefined,
+    timeoutMs: (settings.timeoutSec ?? (cloud ? 120 : 600)) * 1000,
     // Always explicit: "medium" when the toggle is on, "none" when off (so we
     // actively disable thinking instead of leaving it to the model's default).
     reasoningEffort: reasoningEffortFor(settings.reasoning),
@@ -584,6 +626,7 @@ async function translate(): Promise<void> {
   if (!parsed) return;
   persist();
   if (!settings.baseUrl) return toast("Set a base URL in Model & connection.", true);
+  if (!normalizeBaseUrl(settings.baseUrl)) return toast(INVALID_BASE_URL, true);
   if (!settings.model) {
     // Many local servers (e.g. llama.cpp) load a single model — auto-pick it.
     try {
@@ -716,13 +759,24 @@ async function saveFile(): Promise<void> {
   }
 }
 
+/** API keys typed in this session, by preset. In memory only. */
+const apiKeys = new Map<string, string>();
+
 function onPresetChange(): void {
-  const preset = ENDPOINT_PRESETS.find((p) => p.id === el<HTMLSelectElement>("preset").value);
-  if (preset) {
-    if (preset.baseUrl) el<HTMLInputElement>("baseUrl").value = preset.baseUrl;
-    el("presetHint").textContent = preset.hint ?? "";
-    el<HTMLInputElement>("model").value = ""; // drop any model from the previous endpoint
-  }
+  // `settings` still describes the preset being left. Load the new preset's own
+  // values before anything is sent, or its server would get the old one's key.
+  apiKeys.set(settings.presetId, settings.apiKey);
+  settings.endpoints = {
+    ...settings.endpoints,
+    [settings.presetId]: { baseUrl: settings.baseUrl, model: settings.model },
+  };
+  const id = el<HTMLSelectElement>("preset").value;
+  const preset = ENDPOINT_PRESETS.find((p) => p.id === id);
+  const own = settings.endpoints[id];
+  el<HTMLInputElement>("baseUrl").value = own?.baseUrl || preset?.baseUrl || "";
+  el<HTMLInputElement>("model").value = own?.model ?? "";
+  el<HTMLInputElement>("apiKey").value = apiKeys.get(id) ?? "";
+  el("presetHint").textContent = preset?.hint ?? "";
   clearModels(); // never carry one provider's models into the next
   persist();
   discoverModelsIfAllowed(); // probe now if local/keyed; else wait for the key
@@ -789,7 +843,10 @@ function wireEvents(): void {
     applyDir();
   });
   el("baseUrl").addEventListener("change", () => {
+    const input = el<HTMLInputElement>("baseUrl");
+    input.value ||= ENDPOINT_PRESETS.find((p) => p.id === settings.presetId)?.baseUrl ?? "";
     persist();
+    input.value = settings.baseUrl; // show the tidied address
     clearModels();
     discoverModelsIfAllowed(); // different server -> re-discover (if allowed)
   });
@@ -798,7 +855,7 @@ function wireEvents(): void {
     // A key just appeared/changed -> probe the key-gated endpoint now.
     if (canDiscoverModels()) void testConnection();
   });
-  for (const id of ["sourceLang", "model", "batchSize", "contextLines", "parallelRequests", "temperature", "contextNote", "glossary", "tone", "refine", "reasoning"]) {
+  for (const id of ["sourceLang", "model", "batchSize", "contextLines", "parallelRequests", "temperature", "timeoutSec", "contextNote", "glossary", "tone", "refine", "reasoning"]) {
     el(id).addEventListener("change", persist);
   }
   setupModelDropdown();

@@ -5,6 +5,9 @@ export interface AppSettings {
   presetId: string;
   baseUrl: string;
   model: string;
+  /** Address and model last used with each preset, restored when switching back. */
+  endpoints: Record<string, { baseUrl: string; model: string }>;
+  /** For the selected preset only, and never saved (see `saveSettings`). */
   apiKey: string;
   sourceLang: string;
   targetLang: string;
@@ -12,7 +15,10 @@ export interface AppSettings {
   contextLines: number;
   /** Batches sent in parallel (1 = sequential; >1 mainly speeds up cloud endpoints). */
   parallelRequests: number;
-  temperature: number;
+  /** null = leave it out of the request (the model's own default). */
+  temperature: number | null;
+  /** Seconds to wait for one reply; null = automatic (longer for local servers). */
+  timeoutSec: number | null;
   /** Free-text notes about the material (genre, terminology, names) for the model. */
   contextNote: string;
   /** Free-text glossary: `source = target` term mappings, one per line. */
@@ -31,6 +37,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   presetId: DEFAULT_PRESET_ID,
   baseUrl: "http://localhost:1234/v1",
   model: "",
+  endpoints: {},
   apiKey: "",
   sourceLang: "auto",
   targetLang: "ar",
@@ -38,6 +45,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   contextLines: 6,
   parallelRequests: 1,
   temperature: 0.2,
+  timeoutSec: null,
   contextNote: "",
   glossary: "",
   tone: "default",

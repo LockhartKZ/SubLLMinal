@@ -1,0 +1,260 @@
+// @vitest-environment jsdom
+/**
+ * Runs the real `main.ts` against the real `index.html`, with only the Tauri
+ * layer (network, dialogs, store, file commands, drag-and-drop) replaced.
+ */
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+type Handler = (url: string, body: any, init: RequestInit) => Response | Promise<Response>;
+interface Sent { url: string; headers: Record<string, string>; body: any }
+
+const tauri = vi.hoisted(() => ({
+  store: new Map<string, unknown>(),
+  files: new Map<string, string>(),
+  written: [] as { path: string; contents: string }[],
+  saveDialog: [] as any[],
+  openPath: null as string | null,
+  drop: null as null | ((e: any) => Promise<void> | void),
+  fetch: null as unknown as (url: string, init: RequestInit) => Promise<Response>,
+}));
+
+vi.mock("@tauri-apps/plugin-http", () => ({
+  fetch: (url: string, init: RequestInit) => tauri.fetch(url, init),
+}));
+vi.mock("@tauri-apps/plugin-store", () => ({
+  load: async () => ({
+    get: async (k: string) => structuredClone(tauri.store.get(k)),
+    set: async (k: string, v: unknown) => void tauri.store.set(k, structuredClone(v)),
+    save: async () => {},
+  }),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: async () => tauri.openPath,
+  save: async (opts: any) => (tauri.saveDialog.push(opts), opts.defaultPath),
+}));
+vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: async () => {} }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string, args: any) => {
+    if (cmd === "read_text_file") {
+      const text = tauri.files.get(args.path);
+      if (text === undefined) throw `Could not read ${args.path}`;
+      return text;
+    }
+    if (cmd === "write_text_file") return void tauri.written.push(args);
+    throw new Error(`unexpected command ${cmd}`);
+  },
+}));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: async (h: any) => void (tauri.drop = h) }),
+}));
+
+const html = readFileSync("index.html", "utf8").replace(/<script[\s\S]*?<\/script>/, "");
+let sent: Sent[] = [];
+let undo: (() => void)[] = [];
+
+const json = (body: unknown, init?: ResponseInit) => new Response(JSON.stringify(body), init);
+const models = (...ids: string[]) => json({ data: ids.map((id) => ({ id })) });
+const chat = (content: string) => json({ choices: [{ message: { content }, finish_reason: "stop" }] });
+/** The `[[id]] text` lines of a request, each run through `f`. */
+const translate = (body: any, f: (s: string) => string) =>
+  chat(
+    [...body.messages.at(-1).content.matchAll(/^\[\[(\d+)\]\] (.*)$/gm)]
+      .map((m: RegExpMatchArray) => `[[${m[1]}]] ${f(m[2])}`)
+      .join("\n"),
+  );
+const echoServer: Handler = (url, body) =>
+  url.endsWith("/models") ? models("m1") : translate(body, (s) => s.toUpperCase());
+
+function serve(handler: Handler): void {
+  tauri.fetch = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body as string) : undefined;
+    sent.push({ url: String(url), headers: { ...(init.headers as Record<string, string>) }, body });
+    return handler(String(url), body, init);
+  };
+}
+
+const el = <T extends HTMLElement = HTMLInputElement>(id: string) => document.getElementById(id) as unknown as T;
+const flush = () => new Promise((r) => setTimeout(r, 0));
+async function set(id: string, value: string): Promise<void> {
+  el(id).value = value;
+  el(id).dispatchEvent(new Event("input", { bubbles: true }));
+  el(id).dispatchEvent(new Event("change", { bubbles: true }));
+  await flush();
+}
+
+/** Launch the app with these saved settings; null keeps what the last launch saved. */
+async function boot(saved: Record<string, unknown> | null = { model: "m1" }): Promise<void> {
+  if (saved) tauri.store.set("app", saved);
+  document.documentElement.innerHTML = html;
+  vi.resetModules();
+  tauri.drop = null;
+  await import("../src/main");
+  await vi.waitFor(() => expect(tauri.drop).not.toBeNull());
+  await flush();
+}
+
+const SRT = (...lines: string[]) =>
+  lines.map((t, i) => `${i + 1}\n00:00:0${i},000 --> 00:00:0${i + 1},000\n${t}\n`).join("\n");
+async function openFile(content: string, path = "C:/subs/a.srt"): Promise<void> {
+  tauri.files.set(path, content);
+  await tauri.drop!({ payload: { type: "drop", paths: [path] } });
+  await flush();
+}
+const click = (id: string) => el(id).click();
+const toastText = () => el("toast").textContent ?? "";
+/** Click Translate and wait for the run to end. */
+async function translateFile(): Promise<void> {
+  click("translateBtn");
+  await vi.waitFor(() => expect(el<HTMLButtonElement>("cancelBtn").disabled).toBe(false));
+  await vi.waitFor(() => expect(el<HTMLButtonElement>("cancelBtn").disabled).toBe(true));
+}
+
+beforeEach(() => {
+  tauri.store.clear();
+  tauri.files.clear();
+  tauri.written.length = 0;
+  tauri.saveDialog.length = 0;
+  sent = [];
+  serve(echoServer);
+  // Each boot adds listeners to the one shared document: remove them afterwards.
+  for (const target of [document, window]) {
+    const add = target.addEventListener.bind(target);
+    vi.spyOn(target, "addEventListener").mockImplementation((...args: any[]) => {
+      (add as any)(...args);
+      undo.push(() => (target.removeEventListener as any)(...args));
+    });
+  }
+});
+afterEach(() => {
+  undo.forEach((f) => f());
+  undo = [];
+  vi.restoreAllMocks();
+});
+
+describe("provider requests", () => {
+  it("sends an empty Origin, which makes plugin-http remove the header", async () => {
+    await boot();
+    await set("baseUrl", "http://localhost:9/v1");
+    expect(sent.length).toBeGreaterThan(1);
+    for (const r of sent) expect(r.headers.Origin).toBe("");
+  });
+
+  it.each([
+    [{ presetId: "lmstudio" }, 600],
+    [{ presetId: "openai", baseUrl: "https://api.openai.com/v1" }, 120],
+    [{ presetId: "openai", baseUrl: "https://api.openai.com/v1", timeoutSec: 45 }, 45],
+  ])("waits as long as the setting says, or longer for local servers: %j", async (saved, seconds) => {
+    await boot({ model: "m1", ...saved });
+    await openFile(SRT("hello"));
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    await translateFile();
+    expect(timers.mock.calls.map((c) => c[1])).toContain(seconds * 1000);
+  });
+
+  it("says a cancelled run was cancelled, not that the server is unreachable", async () => {
+    await boot();
+    await openFile(SRT("hello"));
+    serve((_u, _b, init) => new Promise((_r, rej) => init.signal!.addEventListener("abort", () => rej("Request canceled"))));
+    click("translateBtn");
+    await vi.waitFor(() => expect(sent.at(-1)!.url).toContain("/chat/"));
+    click("cancelBtn");
+    await vi.waitFor(() => expect(toastText()).toMatch(/^Cancelled/));
+    expect(el("toast").classList.contains("error")).toBe(false);
+  });
+
+  it("leaves the temperature out when the field is empty, also after a restart", async () => {
+    await boot({ model: "m1", temperature: 0.7 }); // as an older version saved it
+    await openFile(SRT("hello"));
+    await translateFile();
+    expect(sent.at(-1)!.body.temperature).toBe(0.7);
+    await set("temperature", "");
+    await translateFile();
+    expect("temperature" in sent.at(-1)!.body).toBe(false);
+    await boot(null);
+    expect(el("temperature").value).toBe("");
+  });
+
+  it("tidies the Base URL and warns about a key over remote http", async () => {
+    await boot();
+    await set("baseUrl", "localhost:1234/v1/chat/completions");
+    expect(el("baseUrl").value).toBe("http://localhost:1234/v1");
+    expect(sent.at(-1)!.url).toBe("http://localhost:1234/v1/models");
+    await set("apiKey", "sk-test");
+    expect(el("keyWarning").hidden).toBe(true);
+    await set("baseUrl", "http://llm.example.com/v1");
+    await set("apiKey", "sk-test");
+    expect(el("keyWarning").hidden).toBe(false);
+    await set("baseUrl", ""); // back to the preset's own address
+    expect(el("baseUrl").value).toBe("http://localhost:1234/v1");
+  });
+
+  it("says a wrong address is not connected", async () => {
+    await boot();
+    serve(() => new Response("<html>router login</html>"));
+    click("testBtn");
+    await vi.waitFor(() => expect(el("connStatus").textContent).toMatch(/did not return a model list/));
+    expect(el("connDot").classList.contains("fail")).toBe(true);
+  });
+});
+
+describe("switching providers", () => {
+  const keyFor = (host: string) =>
+    sent.filter((r) => r.url.includes(host)).map((r) => r.headers.Authorization);
+  const savedApp = () => tauri.store.get("app") as any;
+
+  it("never sends one provider's key to another, and never saves it", async () => {
+    await boot({ presetId: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt" });
+    await set("apiKey", "sk-OPENAI");
+    expect(keyFor("api.openai.com")).toEqual(["Bearer sk-OPENAI"]);
+
+    await set("preset", "deepseek");
+    expect(el("apiKey").value).toBe("");
+    await set("apiKey", "sk-DEEPSEEK");
+    await set("preset", "custom");
+    await set("baseUrl", "http://192.168.1.50:9000/v1");
+    await set("preset", "ollama");
+    expect(sent.filter((r) => !/openai|deepseek/.test(r.url)).map((r) => r.headers.Authorization)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(keyFor("api.deepseek.com")).toEqual(["Bearer sk-DEEPSEEK"]);
+
+    await set("preset", "openai"); // its own key comes back for this session
+    expect(keyFor("api.openai.com").at(-1)).toBe("Bearer sk-OPENAI");
+    expect(JSON.stringify([...tauri.store])).not.toContain("sk-");
+  });
+
+  it("clears the key when the Base URL moves to another host, even without leaving the field", async () => {
+    await boot({ presetId: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt" });
+    await set("apiKey", "sk-OPENAI");
+    await set("baseUrl", "https://api.openai.com/v2"); // same host: keep it
+    expect(el("apiKey").value).toBe("sk-OPENAI");
+    await openFile(SRT("hello"));
+    el("baseUrl").value = "https://evil.example.com/v1"; // typed, no change event yet
+    await translateFile();
+    expect(keyFor("evil.example.com")).toEqual([undefined]);
+    expect(el("apiKey").value).toBe("");
+  });
+
+  it("remembers each provider's address and model, also after a restart", async () => {
+    await boot({ presetId: "custom", baseUrl: "http://192.168.1.50:9000/v1", model: "mine" });
+    await set("preset", "lmstudio");
+    expect(el("baseUrl").value).toBe("http://localhost:1234/v1");
+    await set("model", "local-model");
+    await boot(null);
+    await set("preset", "custom");
+    expect([el("baseUrl").value, el("model").value]).toEqual(["http://192.168.1.50:9000/v1", "mine"]);
+    await set("preset", "lmstudio");
+    expect(el("model").value).toBe("local-model");
+    expect(savedApp().endpoints.custom).toEqual({ baseUrl: "http://192.168.1.50:9000/v1", model: "mine" });
+  });
+
+  it("does not probe a custom endpoint that has no address yet", async () => {
+    await boot();
+    const before = sent.length;
+    await set("preset", "custom");
+    expect(sent.length).toBe(before);
+    expect(el("connStatus").textContent).toMatch(/Base URL/);
+  });
+});

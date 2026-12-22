@@ -77,12 +77,6 @@ function joinUrl(baseUrl: string, path: string): string {
   return baseUrl.replace(/\/+$/, "") + path;
 }
 
-function combineSignals(timeoutMs: number, external?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  if (!external) return timeout;
-  return AbortSignal.any([timeout, external]);
-}
-
 export class LlmClient implements ChatBackend {
   constructor(
     private readonly cfg: LlmConfig,
@@ -95,6 +89,59 @@ export class LlmClient implements ChatBackend {
     return h;
   }
 
+  /**
+   * One request, up to and including the whole reply body. Whether it was
+   * cancelled, timed out or lost is read from the signals, never from the error:
+   * plugin-http rejects with plain strings, before or during the body.
+   */
+  private async request(
+    path: string,
+    init: RequestInit,
+    timeoutMs: number,
+    external?: AbortSignal,
+  ): Promise<{ res: Response; text: string }> {
+    const ctl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctl.abort();
+    }, timeoutMs);
+    const cancel = () => ctl.abort();
+    external?.addEventListener("abort", cancel);
+    if (external?.aborted) cancel();
+    let res: Response;
+    let text: string;
+    try {
+      res = await this.fetchFn(joinUrl(this.cfg.baseUrl, path), {
+        ...init,
+        headers: this.headers(),
+        signal: ctl.signal,
+      });
+      text = await res.text();
+    } catch (err) {
+      if (external?.aborted) throw new LlmError("Request cancelled", "aborted");
+      if (timedOut) {
+        throw new LlmError(`No complete reply within ${Math.round(timeoutMs / 1000)} s`, "timeout");
+      }
+      throw new LlmError(
+        `Could not reach the LLM server (${err instanceof Error ? err.message : String(err)})`,
+        "network",
+      );
+    } finally {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", cancel);
+    }
+    if (!res.ok) {
+      const detail = text.slice(0, 300);
+      throw new LlmError(
+        `Server returned ${res.status} ${res.statusText}${detail ? `: ${detail}` : ""}`,
+        "http",
+        res.status,
+      );
+    }
+    return { res, text };
+  }
+
   async chat(messages: ChatMessage[], signal?: AbortSignal): Promise<string> {
     const body = JSON.stringify({
       model: this.cfg.model,
@@ -104,57 +151,35 @@ export class LlmClient implements ChatBackend {
       ...(this.cfg.maxTokens ? { max_tokens: this.cfg.maxTokens } : {}),
       ...(this.cfg.reasoningEffort ? { reasoning_effort: this.cfg.reasoningEffort } : {}),
     });
-
-    let res: Response;
-    try {
-      res = await this.fetchFn(joinUrl(this.cfg.baseUrl, "/chat/completions"), {
-        method: "POST",
-        headers: this.headers(),
-        body,
-        signal: combineSignals(this.cfg.timeoutMs ?? 120_000, signal),
-      });
-    } catch (err) {
-      throw toLlmError(err, signal);
-    }
-
-    if (!res.ok) {
-      const detail = await safeText(res);
-      throw new LlmError(
-        `Server returned ${res.status} ${res.statusText}${detail ? `: ${detail}` : ""}`,
-        "http",
-        res.status,
-      );
-    }
+    const { text } = await this.request(
+      "/chat/completions",
+      { method: "POST", body },
+      this.cfg.timeoutMs ?? 120_000,
+      signal,
+    );
 
     let data: any;
     try {
-      data = await res.json();
+      data = JSON.parse(text);
     } catch {
-      throw new LlmError("Response was not valid JSON", "bad_response", res.status);
+      throw new LlmError("Response was not valid JSON", "bad_response");
     }
     const content = data?.choices?.[0]?.message?.content;
     if (typeof content !== "string") {
-      throw new LlmError("Response had no message content", "bad_response", res.status);
+      throw new LlmError("Response had no message content", "bad_response");
     }
     return content;
   }
 
   /** List model ids exposed by the endpoint (`GET /models`). */
   async listModels(signal?: AbortSignal): Promise<string[]> {
-    let res: Response;
+    const { text } = await this.request("/models", { method: "GET" }, 30_000, signal);
+    let data: any = null;
     try {
-      res = await this.fetchFn(joinUrl(this.cfg.baseUrl, "/models"), {
-        method: "GET",
-        headers: this.headers(),
-        signal: combineSignals(this.cfg.timeoutMs ?? 30_000, signal),
-      });
-    } catch (err) {
-      throw toLlmError(err, signal);
+      data = JSON.parse(text);
+    } catch {
+      // not a model list
     }
-    if (!res.ok) {
-      throw new LlmError(`Server returned ${res.status} ${res.statusText}`, "http", res.status);
-    }
-    const data: any = await res.json().catch(() => null);
     const list: any[] = data?.data ?? [];
     return list.map((m) => m?.id).filter((id): id is string => typeof id === "string");
   }
@@ -167,28 +192,5 @@ export class LlmClient implements ChatBackend {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  }
-}
-
-function toLlmError(err: unknown, external?: AbortSignal): LlmError {
-  if (err instanceof DOMException && err.name === "AbortError") {
-    return external?.aborted
-      ? new LlmError("Request cancelled", "aborted")
-      : new LlmError("Request timed out", "timeout");
-  }
-  if (err instanceof DOMException && err.name === "TimeoutError") {
-    return new LlmError("Request timed out", "timeout");
-  }
-  return new LlmError(
-    `Could not reach the LLM server (${err instanceof Error ? err.message : String(err)})`,
-    "network",
-  );
-}
-
-async function safeText(res: Response): Promise<string> {
-  try {
-    return (await res.text()).slice(0, 300);
-  } catch {
-    return "";
   }
 }

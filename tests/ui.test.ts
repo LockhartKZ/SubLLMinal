@@ -94,6 +94,22 @@ async function boot(saved: Record<string, unknown> | undefined = { model: "m1" }
   await flush();
 }
 
+const SRT = (...lines: string[]) =>
+  lines.map((t, i) => `${i + 1}\n00:00:0${i},000 --> 00:00:0${i + 1},000\n${t}\n`).join("\n");
+async function openFile(content: string, path = "C:/subs/a.srt"): Promise<void> {
+  tauri.files.set(path, content);
+  await tauri.drop!({ payload: { type: "drop", paths: [path] } });
+  await flush();
+}
+const click = (id: string) => el(id).click();
+const toastText = () => el("toast").textContent ?? "";
+/** Click Translate and wait for the run to end. */
+async function translateFile(): Promise<void> {
+  click("translateBtn");
+  await vi.waitFor(() => expect(el<HTMLButtonElement>("cancelBtn").disabled).toBe(false));
+  await vi.waitFor(() => expect(el<HTMLButtonElement>("cancelBtn").disabled).toBe(true));
+}
+
 beforeEach(() => {
   tauri.store.clear();
   tauri.files.clear();
@@ -122,5 +138,28 @@ describe("provider requests", () => {
     await set("baseUrl", "http://localhost:9/v1");
     expect(sent.length).toBeGreaterThan(1);
     for (const r of sent) expect(r.headers.Origin).toBe("");
+  });
+
+  it.each([
+    [{ presetId: "lmstudio" }, 600],
+    [{ presetId: "openai", baseUrl: "https://api.openai.com/v1" }, 120],
+    [{ presetId: "openai", baseUrl: "https://api.openai.com/v1", timeoutSec: 45 }, 45],
+  ])("waits as long as the setting says, or longer for local servers: %j", async (saved, seconds) => {
+    await boot({ model: "m1", ...saved });
+    await openFile(SRT("hello"));
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    await translateFile();
+    expect(timers.mock.calls.map((c) => c[1])).toContain(seconds * 1000);
+  });
+
+  it("says a cancelled run was cancelled, not that the server is unreachable", async () => {
+    await boot();
+    await openFile(SRT("hello"));
+    serve((_u, _b, init) => new Promise((_r, rej) => init.signal!.addEventListener("abort", () => rej("Request canceled"))));
+    click("translateBtn");
+    await vi.waitFor(() => expect(sent.at(-1)!.url).toContain("/chat/"));
+    click("cancelBtn");
+    await vi.waitFor(() => expect(toastText()).toMatch(/^Cancelled/));
+    expect(el("toast").classList.contains("error")).toBe(false);
   });
 });

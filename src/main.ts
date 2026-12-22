@@ -303,6 +303,7 @@ function applySettings(s: AppSettings): void {
   el<HTMLInputElement>("contextLines").value = String(s.contextLines);
   el<HTMLInputElement>("parallelRequests").value = String(s.parallelRequests);
   el<HTMLInputElement>("temperature").value = String(s.temperature);
+  el<HTMLInputElement>("timeoutSec").value = String(s.timeoutSec ?? "");
   el<HTMLTextAreaElement>("contextNote").value = s.contextNote;
   el<HTMLTextAreaElement>("glossary").value = s.glossary;
   el<HTMLSelectElement>("tone").value = s.tone;
@@ -329,6 +330,7 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
     contextLines: int("contextLines", 6),
     parallelRequests: Math.max(1, int("parallelRequests", 1)),
     temperature: parseFloat(el<HTMLInputElement>("temperature").value) || 0,
+    timeoutSec: int("timeoutSec", 0) || null,
     contextNote: el<HTMLTextAreaElement>("contextNote").value,
     glossary: el<HTMLTextAreaElement>("glossary").value,
     tone: el<HTMLSelectElement>("tone").value,
@@ -343,11 +345,13 @@ function persist(): void {
 }
 
 function currentConfig(): LlmConfig {
+  const cloud = ENDPOINT_PRESETS.find((p) => p.id === settings.presetId)?.category === "cloud";
   return {
     baseUrl: settings.baseUrl,
     model: settings.model,
     apiKey: settings.apiKey.trim() || undefined,
     temperature: settings.temperature,
+    timeoutMs: (settings.timeoutSec ?? (cloud ? 120 : 600)) * 1000,
     // Always explicit: "medium" when the toggle is on, "none" when off (so we
     // actively disable thinking instead of leaving it to the model's default).
     reasoningEffort: reasoningEffortFor(settings.reasoning),
@@ -800,7 +804,7 @@ function wireEvents(): void {
     // A key just appeared/changed -> probe the key-gated endpoint now.
     if (canDiscoverModels()) void testConnection();
   });
-  for (const id of ["sourceLang", "model", "batchSize", "contextLines", "parallelRequests", "temperature", "contextNote", "glossary", "tone", "refine", "reasoning"]) {
+  for (const id of ["sourceLang", "model", "batchSize", "contextLines", "parallelRequests", "temperature", "timeoutSec", "contextNote", "glossary", "tone", "refine", "reasoning"]) {
     el(id).addEventListener("change", persist);
   }
   setupModelDropdown();

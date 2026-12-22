@@ -13,6 +13,8 @@ export interface AppSettings {
   /** Batches sent in parallel (1 = sequential; >1 mainly speeds up cloud endpoints). */
   parallelRequests: number;
   temperature: number;
+  /** Seconds to wait for one reply; null = automatic (longer for local servers). */
+  timeoutSec: number | null;
   /** Free-text notes about the material (genre, terminology, names) for the model. */
   contextNote: string;
   /** Free-text glossary: `source = target` term mappings, one per line. */
@@ -38,6 +40,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   contextLines: 6,
   parallelRequests: 1,
   temperature: 0.2,
+  timeoutSec: null,
   contextNote: "",
   glossary: "",
   tone: "default",

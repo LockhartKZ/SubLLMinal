@@ -9,16 +9,48 @@
  *  - ASS escapes: `\N` (hard break), `\n` (soft break), `\h` (hard space)
  *  - HTML/SRT inline tags: `<i>`, `</i>`, `<font color="...">`, …
  *  - real line breaks within a cue (so multi-line cues keep their structure)
+ *
+ * This module owns every pattern for tokens, markup and direction marks.
  */
 
-const TOKEN_OPEN = "⟦"; // ⟦
-const TOKEN_CLOSE = "⟧"; // ⟧
+/** The placeholder pattern. A new regex each time: a shared /g one keeps its position. */
+export const tokenRe = (): RegExp => /⟦(\d+)⟧/g;
 
-// Order matters: try the longest/most specific constructs first.
-const MASK_RE = /\{[^}]*\}|\\[Nnh]|<\/?[^>\n]+>|\r\n|\n/g;
+/** ASS override block: `{\i1}`, `{\pos(...)}`. */
+const ASS_OVERRIDE = "\\{[^}]*\\}";
+/** Real tags only: `x < 5 and y > 3` and `<< Previously on… >>` are dialogue. */
+const HTML_TAG =
+  "</?(?:[ibus]|em|strong|ruby|rt|br)\\s*/?>|</?(?:font|span)\\b[^<>\\n]*>|</?[cv](?:[.\\s][^<>\\n]*)?>";
 
-function tokenRe(): RegExp {
-  return new RegExp(`${TOKEN_OPEN}(\\d+)${TOKEN_CLOSE}`, "g");
+/** Styling that is not shown as text. */
+export const MARKUP = new RegExp(`${ASS_OVERRIDE}|${HTML_TAG}`, "gi");
+
+/** A visual line break: ASS hard/soft, or a real one. */
+export const LINE_BREAK = /\\N|\\n|\r\n|[\n\r\u2028\u2029]/;
+
+/** Invisible direction marks, ours and any that were in the file. */
+export const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+// Text that already looks like one of our own markers comes first, so it is
+// put back like markup instead of being taken for a marker.
+const MASK_RE = new RegExp(
+  `⟦\\d+⟧|\\[\\[\\d+\\]\\]|${MARKUP.source}|\\\\h|${LINE_BREAK.source}`,
+  "gi",
+);
+
+/** Any decimal digit (Arabic, Persian, Hindi…) as 0-9. */
+function asciiDigit(digit: string): string {
+  const cp = digit.codePointAt(0)!;
+  const row = cp & ~0xf; // each script's digits start at …0 or …6
+  return String(cp - (/\p{Nd}/u.test(String.fromCodePoint(row)) ? row : row + 6));
+}
+
+/** Undo what models do to `⟦n⟧` and `[[n]]`: local digits, spaces, wide brackets. */
+export function normalizeMarkers(text: string): string {
+  const ascii = (n: string) => n.replace(/\p{Nd}/gu, asciiDigit);
+  return text
+    .replace(/⟦\s*(\p{Nd}+)\s*⟧/gu, (_m, n: string) => `⟦${ascii(n)}⟧`)
+    .replace(/[[［【]{2}\s*(\p{Nd}+)\s*[\]］】]{2}/gu, (_m, n: string) => `[[${ascii(n)}]]`);
 }
 
 export interface MaskResult {
@@ -33,7 +65,7 @@ export function maskTags(text: string): MaskResult {
   const masked = text.replace(MASK_RE, (m) => {
     const i = map.length;
     map.push(m);
-    return `${TOKEN_OPEN}${i}${TOKEN_CLOSE}`;
+    return `⟦${i}⟧`;
   });
   return { masked, map };
 }

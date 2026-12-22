@@ -14,6 +14,7 @@ import {
   lenientSingle,
   type BatchLine,
   type ContextPair,
+  type Guidance,
   type RefineLine,
 } from "./prompt";
 import { fixRtlMasked } from "./bidi";
@@ -87,7 +88,11 @@ export async function translateCues(params: TranslateParams): Promise<void> {
   const maxRetries = Math.max(0, params.maxRetries ?? 2);
   const concurrency = Math.max(1, params.concurrency ?? 1);
   const retryDelayMs = params.retryDelayMs ?? 1000;
-  const tone = toneInstruction(params.tone ?? "");
+  const guidance: Guidance = {
+    contextNote: params.contextNote,
+    glossary: params.glossary,
+    tone: toneInstruction(params.tone ?? ""),
+  };
 
   const prepared: Prepared[] = cues.map((cue) => {
     // Translate from the immutable source (parsers always set it); `cue.text`
@@ -166,7 +171,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
   // Translate a group; commit the good ones, return the lines still unresolved.
   const runGroup = async (items: Prepared[], strict: boolean): Promise<Prepared[]> => {
     const batch: BatchLine[] = items.map((p) => ({ id: p.cue.id, masked: p.masked }));
-    const messages = buildMessages(sourceName, targetName, batch, context.slice(-contextLines), strict, params.contextNote, params.glossary, tone);
+    const messages = buildMessages(sourceName, targetName, batch, context.slice(-contextLines), strict, guidance);
     const map = parseTranslations(await chat(messages, items.length));
     return items.filter((p) => {
       const cand = map.get(p.cue.id);
@@ -184,9 +189,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
       [{ id: p.cue.id, masked: p.masked }],
       context.slice(-contextLines),
       true,
-      params.contextNote,
-      params.glossary,
-      tone,
+      guidance,
     );
     const reply = await chat(messages, 1);
     const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply);
@@ -230,14 +233,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
       source: p.masked,
       draft: p.draftMasked ?? p.masked,
     }));
-    const messages = buildRefineMessages(
-      sourceName,
-      targetName,
-      batch,
-      params.contextNote,
-      params.glossary,
-      tone,
-    );
+    const messages = buildRefineMessages(sourceName, targetName, batch, guidance);
 
     let map: Map<string, string> | null = null;
     try {

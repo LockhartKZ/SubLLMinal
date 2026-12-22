@@ -30,6 +30,14 @@ export interface RefineLine {
   draft: string;
 }
 
+/** What the user told us about the material; the same for every prompt. */
+export interface Guidance {
+  contextNote?: string;
+  glossary?: GlossaryEntry[];
+  /** Resolved instruction from `tone.ts`; empty for the default tone. */
+  tone?: string;
+}
+
 const ID_RE = /^\s*\[\[\s*([^\]]+?)\s*\]\]\s?(.*)$/;
 
 function tag(id: string): string {
@@ -37,12 +45,7 @@ function tag(id: string): string {
 }
 
 /** Append the shared context-note / glossary / tone blocks (when present). */
-function pushGuidanceBlocks(
-  lines: string[],
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
-): void {
+function pushGuidanceBlocks(lines: string[], { contextNote, glossary, tone }: Guidance): void {
   const note = contextNote?.trim();
   if (note) {
     lines.push(
@@ -58,24 +61,21 @@ function pushGuidanceBlocks(
       ...glossary.map((g) => `- ${g.source} => ${g.target}`),
     );
   }
-  const tone = toneInstruction?.trim();
-  if (tone) lines.push(`Tone and register: ${tone}`);
+  if (tone?.trim()) lines.push(`Tone and register: ${tone.trim()}`);
 }
 
 export function buildSystemPrompt(
   sourceName: string,
   targetName: string,
   strict: boolean,
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): string {
   const from =
     sourceName.toLowerCase() === "auto-detect"
       ? "Detect the source language and translate"
       : `Translate from ${sourceName}`;
   const lines = [`You are a professional subtitle translator. ${from} to ${targetName}.`];
-  pushGuidanceBlocks(lines, contextNote, glossary, toneInstruction);
+  pushGuidanceBlocks(lines, guidance);
   lines.push(
     "Rules:",
     "- Translate the meaning naturally and concisely, the way real subtitles read.",
@@ -114,14 +114,12 @@ export function buildMessages(
   batch: BatchLine[],
   context: ContextPair[],
   strict = false,
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): ChatMessage[] {
   return [
     {
       role: "system",
-      content: buildSystemPrompt(sourceName, targetName, strict, contextNote, glossary, toneInstruction),
+      content: buildSystemPrompt(sourceName, targetName, strict, guidance),
     },
     { role: "user", content: buildUserPrompt(batch, context) },
   ];
@@ -132,16 +130,14 @@ export function buildMessages(
 export function buildRefineSystemPrompt(
   sourceName: string,
   targetName: string,
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): string {
   const from =
     sourceName.toLowerCase() === "auto-detect" ? "from the source language" : `from ${sourceName}`;
   const lines = [
     `You are a senior subtitle editor refining a draft translation ${from} into ${targetName}.`,
   ];
-  pushGuidanceBlocks(lines, contextNote, glossary, toneInstruction);
+  pushGuidanceBlocks(lines, guidance);
   lines.push(
     "Each line below is the original followed by a draft translation. Improve the draft:",
     "- Fix mistranslations, awkward phrasing, and wrong register or terminology.",
@@ -165,14 +161,12 @@ export function buildRefineMessages(
   sourceName: string,
   targetName: string,
   batch: RefineLine[],
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): ChatMessage[] {
   return [
     {
       role: "system",
-      content: buildRefineSystemPrompt(sourceName, targetName, contextNote, glossary, toneInstruction),
+      content: buildRefineSystemPrompt(sourceName, targetName, guidance),
     },
     { role: "user", content: buildRefineUserPrompt(batch) },
   ];

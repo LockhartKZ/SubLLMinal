@@ -13,6 +13,7 @@
  * Defaults follow the common Netflix Latin-script spec (17 cps, 42 chars/line,
  * 2 lines); they are passed in so they can be made configurable later.
  */
+import { BIDI_CONTROLS, LINE_BREAK, MARKUP } from "./tags";
 import type { Cue } from "./types";
 
 export interface ReadabilityLimits {
@@ -50,19 +51,12 @@ export interface CueReadability {
   ok: boolean;
 }
 
-// Directional controls we (or an older version) may have added for RTL output.
-const BIDI_CONTROLS = /[‪-‮⁦-⁩‎‏]/g;
-const OVERRIDE = /\{[^}]*\}/g; // ASS override block, e.g. {\i1}
-const HTML = /<\/?[^>\n]+>/g; // <i>, </i>, <font ...>
-const HARD_SPACE = /\\h/g; // ASS hard space → reads as a normal space
-const LINE_BREAK = /\\N|\\n|\r\n|\n/; // visual line breaks (ASS hard/soft + real)
-
 /** Visible text of a cue, one trimmed string per rendered line. */
 export function visibleLines(text: string): string[] {
   return text
     .replace(BIDI_CONTROLS, "")
     .split(LINE_BREAK)
-    .map((line) => line.replace(OVERRIDE, "").replace(HTML, "").replace(HARD_SPACE, " ").trim());
+    .map((line) => line.replace(MARKUP, "").replace(/\\h/g, " ").trim()); // \h is a hard space
 }
 
 function codePoints(s: string): number {

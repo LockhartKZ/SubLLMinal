@@ -174,4 +174,26 @@ describe("provider requests", () => {
     await boot(null);
     expect(el("temperature").value).toBe("");
   });
+
+  it("tidies the Base URL and warns about a key over remote http", async () => {
+    await boot();
+    await set("baseUrl", "localhost:1234/v1/chat/completions");
+    expect(el("baseUrl").value).toBe("http://localhost:1234/v1");
+    expect(sent.at(-1)!.url).toBe("http://localhost:1234/v1/models");
+    await set("apiKey", "sk-test");
+    expect(el("keyWarning").hidden).toBe(true);
+    await set("baseUrl", "http://llm.example.com/v1");
+    await set("apiKey", "sk-test");
+    expect(el("keyWarning").hidden).toBe(false);
+    await set("baseUrl", ""); // back to the preset's own address
+    expect(el("baseUrl").value).toBe("http://localhost:1234/v1");
+  });
+
+  it("says a wrong address is not connected", async () => {
+    await boot();
+    serve(() => new Response("<html>router login</html>"));
+    click("testBtn");
+    await vi.waitFor(() => expect(el("connStatus").textContent).toMatch(/did not return a model list/));
+    expect(el("connDot").classList.contains("fail")).toBe(true);
+  });
 });

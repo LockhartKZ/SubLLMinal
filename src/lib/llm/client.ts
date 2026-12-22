@@ -48,6 +48,9 @@ export interface ChatBackend {
   chat(messages: ChatMessage[], signal?: AbortSignal): Promise<string>;
 }
 
+export const INVALID_BASE_URL =
+  "The Base URL is not a valid http:// or https:// address, like http://localhost:1234/v1.";
+
 export class LlmError extends Error {
   constructor(
     message: string,
@@ -75,8 +78,41 @@ export function isTransientLlmError(err: unknown): boolean {
   );
 }
 
-function joinUrl(baseUrl: string, path: string): string {
-  return baseUrl.replace(/\/+$/, "") + path;
+/** This machine or a private network, where plain http is normal. */
+function isLocalHost(hostname: string): boolean {
+  return (
+    /^(127|10)(\.\d+){3}$|^(192\.168|169\.254|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(\.\d+){2}$/.test(hostname) ||
+    /^\[(::1|f[cd]|fe[89ab])/.test(hostname) ||
+    /^[^.[]+$|\.(localhost|local|lan|internal|home\.arpa)$/.test(hostname)
+  );
+}
+
+/**
+ * Tidy a typed Base URL: add a missing scheme (http for local hosts, https
+ * otherwise, so a key never travels in clear by accident) and drop a pasted
+ * endpoint path. Null when it is not a usable http(s) address.
+ */
+export function normalizeBaseUrl(raw: string): string | null {
+  const typed = raw.trim().replace(/\/+$/, "").replace(/\/(chat\/completions|models)$/, "");
+  const hasScheme = /^\s*[a-z][a-z0-9+.-]*:\/\//i.test(raw);
+  try {
+    const url = new URL(hasScheme ? typed : `http://${typed}`);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (hasScheme) return typed;
+    return `${isLocalHost(url.hostname) ? "http" : "https"}://${typed}`;
+  } catch {
+    return null;
+  }
+}
+
+/** True when a key sent to this address would cross the internet unencrypted. */
+export function sendsKeyInClear(baseUrl: string): boolean {
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === "http:" && !isLocalHost(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -95,6 +131,8 @@ export class LlmClient implements ChatBackend {
   private headers(): Record<string, string> {
     const h: Record<string, string> = { "Content-Type": "application/json" };
     if (this.cfg.apiKey) h["Authorization"] = `Bearer ${this.cfg.apiKey}`;
+    // Required by Anthropic's own /models; its chat endpoint ignores it.
+    if (/^https:\/\/api\.anthropic\.com\//.test(this.cfg.baseUrl)) h["anthropic-version"] = "2023-06-01";
     return h;
   }
 
@@ -109,6 +147,8 @@ export class LlmClient implements ChatBackend {
     timeoutMs: number,
     external?: AbortSignal,
   ): Promise<string> {
+    const base = normalizeBaseUrl(this.cfg.baseUrl);
+    if (!base) throw new LlmError(INVALID_BASE_URL, "http");
     const ctl = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -121,7 +161,7 @@ export class LlmClient implements ChatBackend {
     let res: Response;
     let text: string;
     try {
-      res = await this.fetchFn(joinUrl(this.cfg.baseUrl, path), {
+      res = await this.fetchFn(base + path, {
         ...init,
         headers: this.headers(),
         signal: ctl.signal,
@@ -132,10 +172,12 @@ export class LlmClient implements ChatBackend {
       if (timedOut) {
         throw new LlmError(`No complete reply within ${Math.round(timeoutMs / 1000)} s`, "timeout");
       }
-      throw new LlmError(
-        `Could not reach the LLM server (${err instanceof Error ? err.message : String(err)})`,
-        "network",
-      );
+      const { host, hostname } = new URL(base);
+      const hint = isLocalHost(hostname)
+        ? "Is the server started?"
+        : "Check the address, your internet connection and the server's certificate.";
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new LlmError(`Could not reach ${host}. ${hint} (${detail})`, "network");
     } finally {
       clearTimeout(timer);
       external?.removeEventListener("abort", cancel);
@@ -222,7 +264,14 @@ export class LlmClient implements ChatBackend {
     } catch {
       // not a model list
     }
-    const list: any[] = data?.data ?? [];
+    throwProviderError(data);
+    const list = Array.isArray(data) ? data : data?.data; // Together sends a bare list
+    if (!Array.isArray(list)) {
+      throw new LlmError(
+        "This address did not return a model list. Check the Base URL; it usually ends in /v1.",
+        "bad_response",
+      );
+    }
     return list.map((m) => m?.id).filter((id): id is string => typeof id === "string");
   }
 

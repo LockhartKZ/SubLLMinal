@@ -3,6 +3,8 @@ import {
   LlmClient,
   LlmError,
   isTransientLlmError,
+  normalizeBaseUrl,
+  sendsKeyInClear,
   type FetchLike,
   type LlmConfig,
 } from "../src/lib/llm/client";
@@ -75,6 +77,12 @@ describe("cancel, timeout and dropped connections", () => {
     expect(text).toBe("hi");
   });
   afterEach(() => void vi.unstubAllGlobals());
+
+  it("hints at the likely cause of a network error", async () => {
+    const refuse = () => Promise.reject("error sending request for url");
+    expect((await ask(client(refuse))).err?.message).toMatch(/started/i);
+    expect((await ask(client(refuse, { baseUrl: "https://api.example.com/v1" }))).err?.message).toMatch(/certificate/i);
+  });
 });
 
 describe("fields some models reject", () => {
@@ -138,5 +146,58 @@ describe("replies that are not plain text", () => {
     const { err } = await ask(client(() => ok("busy", { status: 408, headers: { "Retry-After": "7" } })));
     expect(isTransientLlmError(err)).toBe(true);
     expect(err?.retryAfterMs).toBe(7000);
+  });
+});
+
+describe("base URL", () => {
+  it.each([
+    ["localhost:1234/v1", "http://localhost:1234/v1"],
+    ["192.168.1.5:1234/v1/", "http://192.168.1.5:1234/v1"],
+    ["api.openai.com/v1", "https://api.openai.com/v1"],
+    [" http://x:1/v1/chat/completions ", "http://x:1/v1"],
+    ["https://x.io/v1/models/", "https://x.io/v1"],
+    ["http://[::1]:8080/v1", "http://[::1]:8080/v1"],
+    ["ftp://x/v1", null],
+    ["http://", null],
+    ["not a url", null],
+    ["", null],
+  ])("normalizes %j to %j", (raw, want) => expect(normalizeBaseUrl(raw)).toBe(want));
+
+  it.each([
+    ["http://api.example.com/v1", true],
+    ["http://8.8.8.8/v1", true],
+    ["https://api.example.com/v1", false],
+    ["http://localhost:1/v1", false],
+    ["http://127.0.0.1:1/v1", false],
+    ["http://[::1]:1/v1", false],
+    ["http://10.0.0.4/v1", false],
+    ["http://172.20.0.4/v1", false],
+    ["http://172.32.0.4/v1", true],
+    ["http://192.168.1.5/v1", false],
+    ["http://nas.local/v1", false],
+    ["http://nas:1234/v1", false],
+    ["http://10.example.com/v1", true],
+  ])("key sent in clear to %j: %j", (url, want) => expect(sendsKeyInClear(url)).toBe(want));
+});
+
+describe("model list", () => {
+  const list = (body: unknown) => client(() => ok(body)).testConnection();
+
+  it("accepts a bare list", async () => {
+    expect(await list([{ id: "a" }, { id: "b" }])).toEqual({ ok: true, models: ["a", "b"] });
+    expect(await list({ data: [] })).toEqual({ ok: true, models: [] });
+  });
+
+  it.each([["<html>router login</html>"], [{ error: "Unexpected endpoint" }], [{ models: "x" }], ["null"]])(
+    "refuses %j",
+    async (body) => expect((await list(body)).ok).toBe(false),
+  );
+
+  it("sends Anthropic the version header it requires, and nobody else", async () => {
+    const seen: any[] = [];
+    const h = (_b: unknown, init: RequestInit) => (seen.push(init.headers), ok({ data: [] }));
+    await client(h, { baseUrl: "https://api.anthropic.com/v1" }).listModels();
+    await client(h).listModels();
+    expect(seen.map((x) => x["anthropic-version"])).toEqual(["2023-06-01", undefined]);
   });
 });

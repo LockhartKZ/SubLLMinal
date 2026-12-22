@@ -3,7 +3,16 @@ import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 
 import { parseSubtitle, type ParsedSubtitle } from "./lib/subtitle";
 import type { Cue } from "./lib/subtitle/types";
-import { LlmClient, LlmError, reasoningEffortFor, type FetchLike, type LlmConfig } from "./lib/llm/client";
+import {
+  INVALID_BASE_URL,
+  LlmClient,
+  LlmError,
+  normalizeBaseUrl,
+  reasoningEffortFor,
+  sendsKeyInClear,
+  type FetchLike,
+  type LlmConfig,
+} from "./lib/llm/client";
 import { ENDPOINT_PRESETS, groupedPresets } from "./lib/llm/presets";
 import { translateCues } from "./lib/translate/engine";
 import { parseGlossary } from "./lib/translate/glossary";
@@ -182,7 +191,10 @@ function canDiscoverModels(): boolean {
 
 /** Auto-probe if allowed; otherwise clear stale models and prompt for a key. */
 function discoverModelsIfAllowed(): void {
-  if (canDiscoverModels()) {
+  if (!settings.baseUrl) {
+    clearModels();
+    setConn("unknown", "Enter the server's Base URL.");
+  } else if (canDiscoverModels()) {
     void testConnection();
   } else {
     clearModels();
@@ -319,10 +331,11 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
     const n = parseInt(el<HTMLInputElement>(id).value, 10);
     return Number.isFinite(n) ? n : def;
   };
+  const baseUrl = el<HTMLInputElement>("baseUrl").value.trim();
   const temperature = parseFloat(el<HTMLInputElement>("temperature").value);
   return {
     presetId: el<HTMLSelectElement>("preset").value,
-    baseUrl: el<HTMLInputElement>("baseUrl").value.trim(),
+    baseUrl: normalizeBaseUrl(baseUrl) ?? baseUrl,
     model: el<HTMLInputElement>("model").value.trim(),
     apiKey: el<HTMLInputElement>("apiKey").value,
     sourceLang: el<HTMLSelectElement>("sourceLang").value,
@@ -343,6 +356,11 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
 function persist(): void {
   settings = { ...settings, ...gatherSettings() };
   void saveSettings(settings);
+  updateKeyWarning();
+}
+
+function updateKeyWarning(): void {
+  el("keyWarning").hidden = !(settings.apiKey && sendsKeyInClear(settings.baseUrl));
 }
 
 function currentConfig(): LlmConfig {
@@ -591,6 +609,7 @@ async function translate(): Promise<void> {
   if (!parsed) return;
   persist();
   if (!settings.baseUrl) return toast("Set a base URL in Model & connection.", true);
+  if (!normalizeBaseUrl(settings.baseUrl)) return toast(INVALID_BASE_URL, true);
   if (!settings.model) {
     // Many local servers (e.g. llama.cpp) load a single model — auto-pick it.
     try {
@@ -796,7 +815,10 @@ function wireEvents(): void {
     applyDir();
   });
   el("baseUrl").addEventListener("change", () => {
+    const input = el<HTMLInputElement>("baseUrl");
+    input.value ||= ENDPOINT_PRESETS.find((p) => p.id === settings.presetId)?.baseUrl ?? "";
     persist();
+    input.value = settings.baseUrl; // show the tidied address
     clearModels();
     discoverModelsIfAllowed(); // different server -> re-discover (if allowed)
   });

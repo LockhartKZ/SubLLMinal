@@ -35,7 +35,7 @@ import {
   revealInFolder,
   type LoadedFile,
 } from "./lib/io/files";
-import { DEFAULT_SETTINGS, loadSettings, saveSettings, type AppSettings } from "./lib/settings";
+import { DEFAULT_SETTINGS, loadSettings, rescueSettings, saveSettings, type AppSettings } from "./lib/settings";
 import {
   filterModels,
   isListed,
@@ -217,6 +217,13 @@ function discoverModelsIfAllowed(): void {
 }
 
 function renderModelMenu(): void {
+  renderModelOptions();
+  // Tells a screen reader which row the arrow keys are on.
+  if (modelHighlight < 0) modelInput().removeAttribute("aria-activedescendant");
+  else modelInput().setAttribute("aria-activedescendant", `model-option-${modelHighlight}`);
+}
+
+function renderModelOptions(): void {
   const menu = el<HTMLUListElement>("modelMenu");
   const shown = visibleOptions(modelOptions, modelInput().value, modelFiltering);
   menu.replaceChildren();
@@ -235,6 +242,7 @@ function renderModelMenu(): void {
   if (modelHighlight >= shown.length) modelHighlight = -1;
   shown.forEach((m, i) => {
     const li = document.createElement("li");
+    li.id = `model-option-${i}`;
     li.className = "combo-option" + (i === modelHighlight ? " active" : "");
     li.textContent = m;
     li.title = m;
@@ -261,6 +269,7 @@ function closeModelMenu(): void {
   el("modelMenu").hidden = true;
   el("modelCombo").classList.remove("open");
   modelInput().setAttribute("aria-expanded", "false");
+  modelInput().removeAttribute("aria-activedescendant");
   modelHighlight = -1;
   modelFiltering = false; // next open shows the full list again
 }
@@ -309,6 +318,8 @@ function setupModelDropdown(): void {
       openModelMenu();
     }
   });
+
+  input.addEventListener("blur", closeModelMenu); // Tab; a click on a row keeps the focus
 
   // Click anywhere outside the combobox closes the menu.
   document.addEventListener("mousedown", (e) => {
@@ -523,6 +534,7 @@ function renderPreview(p: ParsedSubtitle): void {
   for (const cue of p.cues) {
     const row = document.createElement("div");
     row.className = "prow";
+    row.dataset.line = String(frag.childElementCount + 1);
 
     const orig = document.createElement("div");
     orig.className = "cell orig";
@@ -533,6 +545,9 @@ function renderPreview(p: ParsedSubtitle): void {
     trans.className = "cell trans";
     const txt = document.createElement("div");
     txt.className = "txt";
+    txt.setAttribute("role", "textbox");
+    txt.setAttribute("aria-multiline", "true");
+    txt.setAttribute("aria-label", `Translation of line ${row.dataset.line}`);
     // On every change, not on blur: Ctrl+S must save what is on screen, and a
     // visit to a cell is not an edit.
     txt.addEventListener("input", () => {
@@ -545,6 +560,7 @@ function renderPreview(p: ParsedSubtitle): void {
     retrans.type = "button";
     retrans.textContent = "↻";
     retrans.title = "Retranslate this line";
+    retrans.setAttribute("aria-label", `Retranslate line ${row.dataset.line}`);
     retrans.addEventListener("click", () => void retranslateOne(cue));
 
     const badge = document.createElement("span");
@@ -684,6 +700,7 @@ function setConn(state: "unknown" | "ok" | "fail", text: string): void {
   dot.classList.remove("ok", "fail");
   if (state !== "unknown") dot.classList.add(state);
   dot.title = text;
+  el("connState").textContent = { unknown: "", ok: "connected", fail: "not connected" }[state];
   el("connStatus").textContent = text;
 }
 
@@ -852,6 +869,7 @@ async function retranslateOne(cue: Cue): Promise<void> {
 function updateProgress(done: number, total: number): void {
   const pct = total ? Math.round((done / total) * 100) : 0;
   el("progressBar").style.width = `${pct}%`;
+  el("progress").setAttribute("aria-valuenow", String(pct));
   const elapsed = (Date.now() - translateStart) / 1000;
   let extra = "";
   if (done > 0 && elapsed > 0.5) {
@@ -1035,6 +1053,7 @@ async function init(): Promise<void> {
   fillPresets();
   fillLanguages();
   fillTones();
+  const damaged = await rescueSettings();
   settings = await loadSettings();
   applySettings(settings);
   renderRecent();
@@ -1044,6 +1063,7 @@ async function init(): Promise<void> {
   // The API key is never persisted, so a saved cloud provider starts keyless —
   // don't fire a doomed 401; wait for the key (or an explicit Test connection).
   discoverModelsIfAllowed();
+  if (damaged) toast(`The settings file was damaged, so the settings start fresh. The old file is kept as ${damaged}`, true);
 }
 
 void init();

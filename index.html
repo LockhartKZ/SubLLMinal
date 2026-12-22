@@ -16,8 +16,8 @@
       <section id="dropzone" class="dropzone">
         <p>Drag a <strong>.srt</strong> or <strong>.ass</strong> file here, or</p>
         <button id="browseBtn" type="button">Browse…</button>
-        <select id="recentFiles" class="recent" hidden title="Recently opened files"></select>
-        <p id="fileInfo" class="muted"></p>
+        <select id="recentFiles" class="recent" hidden title="Recently opened files" aria-label="Recently opened files"></select>
+        <p id="fileInfo" class="muted" role="status"></p>
       </section>
 
       <section class="row langs">
@@ -31,7 +31,7 @@
       </section>
 
       <details id="settings" class="settings">
-        <summary>Model &amp; connection <span id="connDot" class="conn-dot" title="Connection status"></span></summary>
+        <summary>Model &amp; connection <span id="connDot" class="conn-dot" title="Connection status"></span> <span id="connState" class="conn-state muted"></span></summary>
         <div class="grid">
           <label>Endpoint
             <select id="preset"></select>
@@ -50,7 +50,7 @@
                         aria-label="Show available models">▾</button>
                 <ul id="modelMenu" class="combo-menu" role="listbox" hidden></ul>
               </span>
-              <button id="refreshModels" type="button" title="List models from server">↻</button>
+              <button id="refreshModels" type="button" title="List models from server" aria-label="List models from server">↻</button>
             </span>
           </label>
           <label>API key <span class="muted">(optional, local servers ignore it)</span>
@@ -65,7 +65,7 @@
         </div>
         <div class="row">
           <button id="testBtn" type="button">Test connection</button>
-          <span id="connStatus" class="muted"></span>
+          <span id="connStatus" class="muted" role="status"></span>
         </div>
         <p id="presetHint" class="muted hint"></p>
       </details>
@@ -125,13 +125,13 @@
       </section>
 
       <section id="progressWrap" class="progress-wrap" hidden>
-        <div class="progress"><div id="progressBar" class="bar"></div></div>
+        <div id="progress" class="progress" role="progressbar" aria-label="Translation progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progressBar" class="bar"></div></div>
         <span id="progressText" class="muted"></span>
       </section>
 
       <section id="findReplace" class="row findbar" hidden>
-        <input id="findInput" type="text" placeholder="Find in translations" spellcheck="false" />
-        <input id="replaceInput" type="text" placeholder="Replace with" spellcheck="false" />
+        <input id="findInput" type="text" placeholder="Find in translations" aria-label="Find in translations" spellcheck="false" />
+        <input id="replaceInput" type="text" placeholder="Replace with" aria-label="Replace with" spellcheck="false" />
         <button id="replaceAllBtn" type="button">Replace all</button>
       </section>
 

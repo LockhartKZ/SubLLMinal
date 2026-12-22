@@ -1,5 +1,9 @@
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 /// UTF-16 without a byte-order mark: digits, times and line ends have a zero in
 /// every other byte.
@@ -110,6 +114,24 @@ fn write_text_file(path: String, contents: String) -> Result<(), String> {
         .map_err(|e| format!("Could not write {path}: {e}"))
 }
 
+/// The store plugin starts empty when it cannot read its file, and then writes
+/// over it. Keep a copy of a damaged file; returns where.
+fn rescue(settings: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(settings).ok()?;
+    if serde_json::from_slice::<serde_json::Map<_, _>>(&bytes).is_ok() {
+        return None;
+    }
+    let copy = settings.with_extension("bak.json");
+    fs::write(&copy, bytes).ok()?;
+    Some(copy)
+}
+
+/// Call before the store is loaded. `name` is the store's file name.
+#[tauri::command]
+fn rescue_settings(app: tauri::AppHandle, name: &str) -> Option<PathBuf> {
+    rescue(&tauri_plugin_store::resolve_store_path(&app, name).ok()?)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -119,7 +141,11 @@ pub fn run() {
         // "Open folder" reveals the saved file in the OS file manager
         // (Explorer/Finder/…) — cross-platform, replaces a Windows-only command.
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![read_text_file, write_text_file])
+        .invoke_handler(tauri::generate_handler![
+            read_text_file,
+            write_text_file,
+            rescue_settings
+        ])
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -136,7 +162,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_to_utf8, read_text_file, write_text_file};
+    use super::{decode_to_utf8, read_text_file, rescue, write_text_file};
     use encoding_rs::{
         Encoding, GBK, ISO_2022_JP, SHIFT_JIS, WINDOWS_1251, WINDOWS_1252, WINDOWS_1256,
     };
@@ -217,6 +243,20 @@ mod tests {
             1,
             "nothing left behind"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_kept() {
+        let dir = folder("settings");
+        let settings = dir.join("settings.json");
+        assert_eq!(rescue(&settings), None, "no file yet");
+        fs::write(&settings, r#"{"app":{"glossary":"a = b"}}"#).unwrap();
+        assert_eq!(rescue(&settings), None, "nothing wrong");
+        fs::write(&settings, r#"{"app":{"glossary":"a = "#).unwrap();
+        let copy = rescue(&settings).unwrap();
+        assert_eq!(copy, dir.join("settings.bak.json"));
+        assert_eq!(fs::read(copy).unwrap(), fs::read(&settings).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 

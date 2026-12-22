@@ -18,6 +18,8 @@ const tauri = vi.hoisted(() => ({
   /** Questions asked, and the button to press for the next ones. */
   asked: [] as string[],
   press: "",
+  /** Where the copy of a damaged settings file went. */
+  damaged: null as string | null,
   drop: null as null | ((e: any) => Promise<void> | void),
   fetch: null as unknown as (url: string, init: RequestInit) => Promise<Response>,
 }));
@@ -45,6 +47,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       if (text === undefined) throw `Could not read ${args.path}`;
       return text;
     }
+    if (cmd === "rescue_settings") return tauri.damaged;
     if (cmd === "write_text_file") return void tauri.written.push(args);
     throw new Error(`unexpected command ${cmd}`);
   },
@@ -53,7 +56,8 @@ vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({ onDragDropEvent: async (h: any) => void (tauri.drop = h) }),
 }));
 
-// jsdom lays nothing out, so it has no `innerText`.
+// jsdom lays nothing out, so it has no scrolling and no `innerText`.
+HTMLElement.prototype.scrollIntoView = () => {};
 Object.defineProperty(HTMLElement.prototype, "innerText", {
   configurable: true,
   get(this: HTMLElement) { return this.textContent; },
@@ -144,6 +148,7 @@ beforeEach(() => {
   tauri.saveDialog.length = 0;
   tauri.asked.length = 0;
   tauri.press = "Redo everything";
+  tauri.damaged = null;
   sent = [];
   serve(echoServer);
   // Each boot adds listeners to the one shared document: remove them afterwards.
@@ -419,6 +424,46 @@ describe("messages and shortcuts", () => {
     press({ key: "س", code: "KeyS", ctrlKey: true, altKey: true });
     await flush();
     expect(tauri.saveDialog.length).toBe(1);
+  });
+});
+
+describe("start", () => {
+  it("tells the user when the settings file was damaged", async () => {
+    tauri.damaged = "C:/app/settings.bak.json";
+    await boot(null);
+    expect(toastText()).toContain("C:/app/settings.bak.json");
+    expect(el("toast").classList.contains("error")).toBe(true);
+  });
+});
+
+describe("keyboard and screen reader", () => {
+  it("announces the highlighted model, and closes the list when the focus leaves", async () => {
+    serve(() => models("a", "b"));
+    await boot({ model: "a" });
+    const model = el("model");
+    model.dispatchEvent(new Event("focus"));
+    model.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+    model.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+    const active = document.getElementById(model.getAttribute("aria-activedescendant")!)!;
+    expect(active.textContent).toBe("b");
+    expect(active.getAttribute("aria-selected")).toBe("true");
+    model.dispatchEvent(new Event("blur"));
+    expect(el("modelMenu").hidden).toBe(true);
+    expect(model.hasAttribute("aria-activedescendant")).toBe(false);
+  });
+
+  it("names every control, and reports progress", async () => {
+    await boot(fr);
+    await openFile(SRT("Hello", "Bye"));
+    await translateFile();
+    expect(cells()[1].getAttribute("aria-label")).toBe("Translation of line 2");
+    expect(document.querySelectorAll(".retrans")[1].getAttribute("aria-label")).toBe("Retranslate line 2");
+    expect(el("progress").getAttribute("aria-valuenow")).toBe("100");
+    expect(el("connState").textContent).toBe("connected");
+    const unnamed = [...document.querySelectorAll<HTMLElement>("button, input, select, textarea")].filter(
+      (e) => !(e as HTMLInputElement).labels?.length && !e.getAttribute("aria-label") && !/\p{L}/u.test(e.textContent ?? ""),
+    );
+    expect(unnamed.map((e) => e.id || e.className)).toEqual([]);
   });
 });
 

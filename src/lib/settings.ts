@@ -5,6 +5,9 @@ export interface AppSettings {
   presetId: string;
   baseUrl: string;
   model: string;
+  /** Address and model last used with each preset, restored when switching back. */
+  endpoints: Record<string, { baseUrl: string; model: string }>;
+  /** For the selected preset only, and never saved (see `saveSettings`). */
   apiKey: string;
   sourceLang: string;
   targetLang: string;
@@ -34,6 +37,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   presetId: DEFAULT_PRESET_ID,
   baseUrl: "http://localhost:1234/v1",
   model: "",
+  endpoints: {},
   apiKey: "",
   sourceLang: "auto",
   targetLang: "ar",

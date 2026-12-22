@@ -161,9 +161,8 @@ function modelMenuOpen(): boolean {
 function fillModels(models: string[]): void {
   modelOptions = filterModels(models, ""); // dedupe, keep order
   const input = modelInput();
-  // Auto-pick when the field is empty or holds a model the current endpoint
-  // doesn't serve (e.g. a stale id left over from a different server).
-  if (modelOptions.length > 0 && !modelOptions.includes(input.value)) {
+  // Auto-pick only into an empty field: a typed or remembered model stays.
+  if (modelOptions.length > 0 && !input.value) {
     input.value = modelOptions[0];
     settings.model = modelOptions[0];
     void saveSettings(settings);
@@ -326,7 +325,7 @@ function applySettings(s: AppSettings): void {
 }
 
 /** Read the form fields (everything except programmatic state like recentFiles). */
-function gatherSettings(): Omit<AppSettings, "recentFiles"> {
+function gatherSettings(): Omit<AppSettings, "recentFiles" | "endpoints"> {
   const int = (id: string, def: number) => {
     const n = parseInt(el<HTMLInputElement>(id).value, 10);
     return Number.isFinite(n) ? n : def;
@@ -353,8 +352,26 @@ function gatherSettings(): Omit<AppSettings, "recentFiles"> {
   };
 }
 
+/** Scheme, host and port; "" when there is no usable address. */
+function originOf(baseUrl: string): string {
+  const url = normalizeBaseUrl(baseUrl);
+  return url ? new URL(url).origin : "";
+}
+
 function persist(): void {
-  settings = { ...settings, ...gatherSettings() };
+  const next = gatherSettings();
+  const was = originOf(settings.baseUrl);
+  if (
+    next.apiKey &&
+    next.apiKey === settings.apiKey &&
+    next.presetId === settings.presetId &&
+    was &&
+    originOf(next.baseUrl) !== was
+  ) {
+    next.apiKey = el<HTMLInputElement>("apiKey").value = "";
+    toast("API key cleared: it was for another server.");
+  }
+  settings = { ...settings, ...next };
   void saveSettings(settings);
   updateKeyWarning();
 }
@@ -742,13 +759,24 @@ async function saveFile(): Promise<void> {
   }
 }
 
+/** API keys typed in this session, by preset. In memory only. */
+const apiKeys = new Map<string, string>();
+
 function onPresetChange(): void {
-  const preset = ENDPOINT_PRESETS.find((p) => p.id === el<HTMLSelectElement>("preset").value);
-  if (preset) {
-    if (preset.baseUrl) el<HTMLInputElement>("baseUrl").value = preset.baseUrl;
-    el("presetHint").textContent = preset.hint ?? "";
-    el<HTMLInputElement>("model").value = ""; // drop any model from the previous endpoint
-  }
+  // `settings` still describes the preset being left. Load the new preset's own
+  // values before anything is sent, or its server would get the old one's key.
+  apiKeys.set(settings.presetId, settings.apiKey);
+  settings.endpoints = {
+    ...settings.endpoints,
+    [settings.presetId]: { baseUrl: settings.baseUrl, model: settings.model },
+  };
+  const id = el<HTMLSelectElement>("preset").value;
+  const preset = ENDPOINT_PRESETS.find((p) => p.id === id);
+  const own = settings.endpoints[id];
+  el<HTMLInputElement>("baseUrl").value = own?.baseUrl || preset?.baseUrl || "";
+  el<HTMLInputElement>("model").value = own?.model ?? "";
+  el<HTMLInputElement>("apiKey").value = apiKeys.get(id) ?? "";
+  el("presetHint").textContent = preset?.hint ?? "";
   clearModels(); // never carry one provider's models into the next
   persist();
   discoverModelsIfAllowed(); // probe now if local/keyed; else wait for the key

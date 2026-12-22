@@ -197,3 +197,64 @@ describe("provider requests", () => {
     expect(el("connDot").classList.contains("fail")).toBe(true);
   });
 });
+
+describe("switching providers", () => {
+  const keyFor = (host: string) =>
+    sent.filter((r) => r.url.includes(host)).map((r) => r.headers.Authorization);
+  const savedApp = () => tauri.store.get("app") as any;
+
+  it("never sends one provider's key to another, and never saves it", async () => {
+    await boot({ presetId: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt" });
+    await set("apiKey", "sk-OPENAI");
+    expect(keyFor("api.openai.com")).toEqual(["Bearer sk-OPENAI"]);
+
+    await set("preset", "deepseek");
+    expect(el("apiKey").value).toBe("");
+    await set("apiKey", "sk-DEEPSEEK");
+    await set("preset", "custom");
+    await set("baseUrl", "http://192.168.1.50:9000/v1");
+    await set("preset", "ollama");
+    expect(sent.filter((r) => !/openai|deepseek/.test(r.url)).map((r) => r.headers.Authorization)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(keyFor("api.deepseek.com")).toEqual(["Bearer sk-DEEPSEEK"]);
+
+    await set("preset", "openai"); // its own key comes back for this session
+    expect(keyFor("api.openai.com").at(-1)).toBe("Bearer sk-OPENAI");
+    expect(JSON.stringify([...tauri.store])).not.toContain("sk-");
+  });
+
+  it("clears the key when the Base URL moves to another host, even without leaving the field", async () => {
+    await boot({ presetId: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt" });
+    await set("apiKey", "sk-OPENAI");
+    await set("baseUrl", "https://api.openai.com/v2"); // same host: keep it
+    expect(el("apiKey").value).toBe("sk-OPENAI");
+    await openFile(SRT("hello"));
+    el("baseUrl").value = "https://evil.example.com/v1"; // typed, no change event yet
+    await translateFile();
+    expect(keyFor("evil.example.com")).toEqual([undefined]);
+    expect(el("apiKey").value).toBe("");
+  });
+
+  it("remembers each provider's address and model, also after a restart", async () => {
+    await boot({ presetId: "custom", baseUrl: "http://192.168.1.50:9000/v1", model: "mine" });
+    await set("preset", "lmstudio");
+    expect(el("baseUrl").value).toBe("http://localhost:1234/v1");
+    await set("model", "local-model");
+    await boot(null);
+    await set("preset", "custom");
+    expect([el("baseUrl").value, el("model").value]).toEqual(["http://192.168.1.50:9000/v1", "mine"]);
+    await set("preset", "lmstudio");
+    expect(el("model").value).toBe("local-model");
+    expect(savedApp().endpoints.custom).toEqual({ baseUrl: "http://192.168.1.50:9000/v1", model: "mine" });
+  });
+
+  it("does not probe a custom endpoint that has no address yet", async () => {
+    await boot();
+    const before = sent.length;
+    await set("preset", "custom");
+    expect(sent.length).toBe(before);
+    expect(el("connStatus").textContent).toMatch(/Base URL/);
+  });
+});

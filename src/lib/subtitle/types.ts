@@ -21,6 +21,10 @@ export interface Cue {
    * previous translation or a manual edit.
    */
   source?: string;
+  /** What `text` holds now. Unset: not translated yet, `text` is the source. */
+  status?: "done" | "edited" | "failed";
+  /** Why this line needs a look, for the user. */
+  flag?: string;
   /** Read-only timing metadata in milliseconds, when the format provides it. */
   start?: number;
   end?: number;

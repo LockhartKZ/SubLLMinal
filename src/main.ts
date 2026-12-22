@@ -478,6 +478,8 @@ function renderPreview(p: ParsedSubtitle): void {
       const edited = txt.innerText.replace(/\n+$/, "");
       if (edited !== cue.text) {
         cue.text = edited;
+        cue.status = "edited";
+        cue.flag = undefined;
         markEdited();
       }
       updateBadge(cue); // edit may have changed reading speed / length
@@ -503,22 +505,20 @@ function renderPreview(p: ParsedSubtitle): void {
 }
 
 /**
- * Show/refresh the reading-speed warning badge for one cue. Advisory only —
- * never blocks Save. Measures the current (translated/edited) `cue.text`; an
- * empty cell or a comfortable line shows nothing.
+ * Show/refresh the warning badge for one cue: the engine's flag and the reading
+ * speed. Advisory only — never blocks Save. Measures the current
+ * (translated/edited) `cue.text`; an empty cell or a comfortable line shows nothing.
  */
 function updateBadge(cue: Cue): void {
   const badge = transBadges.get(cue.id);
   if (!badge) return;
   const r = assessReadability(cue);
-  if (r.ok) {
-    badge.hidden = true;
-    badge.textContent = "";
-    badge.title = "";
-    return;
-  }
   const labels: string[] = [];
   const tips: string[] = [];
+  if (cue.flag) {
+    labels.push(cue.status === "failed" ? "not translated" : "check");
+    tips.push(cue.flag);
+  }
   if (r.tooFast && r.cps !== undefined) {
     labels.push(`${Math.round(r.cps)} cps`);
     tips.push(`Reading speed ${r.cps.toFixed(1)} cps exceeds the ${DEFAULT_LIMITS.maxCps} cps guideline — too fast to read comfortably. Shorten the line or it needs more screen time.`);
@@ -531,9 +531,9 @@ function updateBadge(cue: Cue): void {
     labels.push(`${r.lineCount} lines`);
     tips.push(`${r.lineCount} lines (max ${DEFAULT_LIMITS.maxLines}).`);
   }
-  badge.textContent = `⚠ ${labels.join(" · ")}`;
+  badge.textContent = labels.length ? `⚠ ${labels.join(" · ")}` : "";
   badge.title = tips.join("\n");
-  badge.hidden = false;
+  badge.hidden = labels.length === 0;
 }
 
 function applyDir(): void {
@@ -648,7 +648,7 @@ async function translate(): Promise<void> {
   abort = new AbortController();
   translateStart = Date.now();
   try {
-    await translateCues({
+    const { failed, unrefined, error } = await translateCues({
       cues: parsed.cues,
       backend: new LlmClient(currentConfig(), transport),
       sourceName: promptName(settings.sourceLang),
@@ -666,7 +666,12 @@ async function translate(): Promise<void> {
       onProgress: updateProgress,
     });
     refreshTranslationCells();
-    toast(`Done — ${parsed.cues.length} line(s) translated.`);
+    const notes = [];
+    if (failed) notes.push(`${failed} line(s) could not be translated`);
+    if (unrefined) notes.push(`${unrefined} line(s) kept the first draft, not refined`);
+    if (error) notes.push(`last error: ${msg(error)}`);
+    if (notes.length) toast(`Finished, but ${notes.join("; ")}`, failed > 0);
+    else toast(`Done — ${parsed.cues.length} line(s) translated.`);
     btn("saveBtn").disabled = false;
   } catch (err) {
     refreshTranslationCells();
@@ -702,11 +707,11 @@ async function retranslateOne(cue: Cue, txtEl: HTMLElement, button: HTMLButtonEl
       maxRetries: 2,
     });
     txtEl.textContent = cue.text;
-    updateBadge(cue);
     if (cue.text !== before) markEdited();
   } catch (err) {
     toast(`Retranslate failed: ${msg(err)}`, true);
   } finally {
+    updateBadge(cue);
     button.disabled = false;
   }
 }

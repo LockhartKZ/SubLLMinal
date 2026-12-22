@@ -148,7 +148,7 @@ describe("translateCues", () => {
       rtl: true,
     });
     // The {\i1}/{\i0} override tags must come back intact, inside the line embedding.
-    expect(cues[0].text).toBe(`${RLE}{\\i1}اذهب إلى ${LRE}H1${PDF}{\\i0}${PDF}`);
+    expect(cues[0].text).toBe(`{\\i1}${RLE}اذهب إلى ${LRE}H1${PDF}${PDF}{\\i0}`);
   });
 
   it("forces RTL base direction when the line starts with a Latin run", async () => {

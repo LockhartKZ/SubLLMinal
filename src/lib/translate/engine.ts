@@ -192,7 +192,7 @@ export async function translateCues(params: TranslateParams): Promise<void> {
       guidance,
     );
     const reply = await chat(messages, 1);
-    const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply);
+    const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply, p.masked);
     commit(p, sameTokens(p.masked, parsed) ? parsed : reconcileTokens(p.masked, parsed));
   };
 

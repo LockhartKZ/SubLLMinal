@@ -81,7 +81,7 @@ describe("prompt", () => {
   });
 
   it("parses [[id]] lines into a map", () => {
-    const m = parseTranslations("[[0]] hola\nnoise\n[[1]] mundo");
+    const m = parseTranslations("noise\n[[0]] hola\n\nnoise\n[[1]] mundo");
     expect(m.get("0")).toBe("hola");
     expect(m.get("1")).toBe("mundo");
   });

@@ -20,8 +20,12 @@ defaults:
     shell: bash
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.platform }})
+    needs: test
     strategy:
       fail-fast: false
       matrix:

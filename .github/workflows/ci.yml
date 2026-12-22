@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly, so new dependency advisories show up without a push.
+  schedule:
+    - cron: "17 6 * * 1"
+  # The release workflow runs these same jobs before it builds.
+  workflow_call:
 
 # Least privilege: this workflow only reads the repo to test it. Without this
 # block the GITHUB_TOKEN inherits the repo default (often read/write), which a
@@ -33,6 +38,26 @@ jobs:
 
       - name: Unit tests
         run: npm test
+
+  rust:
+    name: Rust tests & clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Rust tests
+        run: cargo test --locked
+        working-directory: src-tauri
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: src-tauri
 
   rust-audit:
     name: Rust dependency audit

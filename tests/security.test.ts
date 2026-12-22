@@ -5,10 +5,10 @@ import { readFileSync } from "node:fs";
  * Locks in the production hardening of the Tauri shell.
  *
  * The webview can invoke our custom Rust commands `read_text_file` /
- * `write_text_file` (arbitrary file read/write, NOT ACL-gated) and has a broad
+ * `write_text_file` (any .srt/.ass/.ssa file, NOT ACL-gated) and has a broad
  * outbound http scope. With the Content-Security-Policy disabled, any future
  * HTML-injection bug (e.g. rendering subtitle text as markup) would escalate to
- * full host compromise. These assertions keep the shipped CSP restrictive.
+ * reading and replacing the user's files, and sending them out. These assertions keep the shipped CSP restrictive.
  *
  * NOTE: this guards the config value only. The CSP must still be verified live
  * (`npm run tauri dev` + a production build) before a release.
@@ -107,6 +107,17 @@ describe("release workflow hardening", () => {
     expect(releaseYml).toMatch(/^ {2}build:[\s\S]*?needs: test\s*$/m);
     expect(ciYml).toMatch(/cargo test/);
     expect(ciYml).toMatch(/cargo clippy .*-D warnings/);
+  });
+
+  it("never replaces the files of a published release", () => {
+    expect(releaseYml).toMatch(/isDraft[\s\S]*!= "true"[\s\S]*exit 1[\s\S]*--clobber/);
+  });
+
+  it("has one version everywhere, or the release would refuse the tag", () => {
+    const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+    const cargo = /^version = "(.*)"/m.exec(read("../src-tauri/Cargo.toml"))![1];
+    expect(cargo).toBe(JSON.parse(read("../package.json")).version);
+    expect(conf.version).toBe("../package.json");
   });
 
   it("pins every external action to a full commit SHA", () => {

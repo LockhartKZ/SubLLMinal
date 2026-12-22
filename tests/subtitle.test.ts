@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseSrt } from "../src/lib/subtitle/srt";
 import { parseAss } from "../src/lib/subtitle/ass";
+import { fixRtlText } from "../src/lib/translate/bidi";
 import {
   maskTags,
   restoreTags,
@@ -65,6 +66,9 @@ describe("srt variants", () => {
     ["no blank line between cues", `1\n${T(1)}\nHello\n2\n${T(2)}\nBye`, ["Hello", "Bye"]],
     ["an empty cue", `1\n${T(1)}\n\n2\n${T(2)}\nBye\n`, ["", "Bye"]],
     ["a number as text", `1\n${T(1)}\n1984\n\n2\n${T(2)}\n1985\n`, ["1984", "1985"]],
+    ["a blank line after the number", `1\n\n${T(1)}\nHello\n\n2\n\n${T(2)}\nBye\n`, ["Hello", "Bye"]],
+    ["blank lines around the number of an empty cue", `1\n\n${T(1)}\n\n2\n \n\n${T(2)}\nBye\n`, ["", "Bye"]],
+    ["a number as text, and no cue numbers", `${T(1)}\n1984\n\n${T(2)}\nIn\n1985\n\n${T(3)}\nBye\n`, ["1984", "In\n1985", "Bye"]],
     ["an arrow in the text", `1\n${T(1)}\nA --> B\n\n2\n${T(2)}\nBye\n`, ["A --> B", "Bye"]],
     ["position data after the time", `1\n${T(1)} X1:40 X2:600\nHello\n\n2\n${T(2)}\nBye\n`, ["Hello", "Bye"]],
     ["Windows line endings", usual.replace(/\n/g, "\r\n"), ["Hello\nthere", "Bye"]],
@@ -148,6 +152,24 @@ describe("ass", () => {
     const p = parseAss(fixture("sample.ass"));
     p.cues[0].text = "Bonjour\ntoi";
     expect(parseAss(p.serialize()).cues.map((c) => c.text)).toEqual(["Bonjour\\Ntoi", p.cues[1].text]);
+  });
+
+  it("asks players to order a right-to-left line as a whole, once, and only when it changed", () => {
+    const line = (text: string) => `[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,${text}\n`;
+    const p = parseAss(line("He said {\\i1}yes{\\i0}."));
+    p.cues[0].text = fixRtlText("قال {\\i1}نعم{\\i0}.");
+    const saved = p.serialize();
+    expect(saved).toBe(line(`${p.cues[0].text}{\\fe-1}`));
+
+    const again = parseAss(saved);
+    expect(again.serialize()).toBe(saved);
+    again.cues[0].text = fixRtlText(again.cues[0].text.replace("نعم", "لا"));
+    expect(again.serialize()).toBe(saved.replace("نعم", "لا"));
+
+    const older = line(p.cues[0].text); // a file with our marks, from before
+    expect(parseAss(older).serialize()).toBe(older);
+    p.cues[0].text = "Il a dit {\\i1}oui{\\i0}.";
+    expect(p.serialize()).toBe(line(p.cues[0].text));
   });
 
   it("keeps headers/styles/comments after translation", () => {

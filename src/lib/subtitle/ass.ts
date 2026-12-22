@@ -1,3 +1,4 @@
+import { RLE } from "../translate/bidi";
 import { splitLines, type Cue, type ParsedSubtitle } from "./types";
 
 /**
@@ -17,6 +18,14 @@ interface LineEntry {
   prefix?: string; // everything up to and including the comma before Text
   cue?: Cue;
 }
+
+/**
+ * libass (VLC, mpv, ffmpeg) places every stretch between two styles from left to right,
+ * and every letter when the style has letter spacing. That scrambles right-to-left text.
+ * This encoding makes it order the line as a whole. The last one in a line counts, and
+ * at the end it changes no font in other players.
+ */
+const WHOLE_LINE_ORDER = "{\\fe-1}";
 
 /** Map each `Format:` column name (lowercased) to its 0-based index. */
 function parseFormatFields(formatLine: string): Map<string, number> {
@@ -104,7 +113,14 @@ export function parseAss(input: string): ParsedSubtitle {
     serialize(): string {
       // A real line break would cut the text off: ASS writes breaks as `\N`.
       const oneLine = (text: string) => text.replace(/\r\n|\r|\n/g, "\\N");
-      return entries.map((e) => (e.cue ? e.prefix! + oneLine(e.cue.text) : e.raw)).join("");
+      return entries
+        .map(({ raw, prefix, cue }) => {
+          if (!cue || cue.text === cue.source) return raw;
+          const text = oneLine(cue.text);
+          const mark = text.includes(RLE) && !text.endsWith(WHOLE_LINE_ORDER) ? WHOLE_LINE_ORDER : "";
+          return prefix + text + mark;
+        })
+        .join("");
     },
   };
 }

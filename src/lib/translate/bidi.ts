@@ -16,7 +16,7 @@
  *
  * Tags around a line stay outside the marks: ASS renderers work out direction
  * separately for each stretch between tags, so a mark before `{\i1}` does nothing.
- * For the same reason a line with a tag in the middle cannot be fully fixed.
+ * The order of those stretches is set when an ASS file is written (`ass.ts`).
  *
  * Why the *legacy* embedding controls and not the newer isolates (`U+2066`…):
  * tested live in VLC and MPC-HC, the isolates either get stripped (order still

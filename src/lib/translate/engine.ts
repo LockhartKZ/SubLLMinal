@@ -1,11 +1,14 @@
 import { LlmError, isTransientLlmError, type ChatBackend, type ChatMessage } from "../llm/client";
 import type { Cue } from "../subtitle/types";
 import {
+  BIDI_CONTROLS,
   maskTags,
+  reconcileTokens,
   restoreTags,
-  sameTokens,
+  tagsIntact,
   hasTranslatableText,
   stripTokens,
+  tokenRe,
 } from "../subtitle/tags";
 import {
   buildMessages,
@@ -14,6 +17,7 @@ import {
   lenientSingle,
   type BatchLine,
   type ContextPair,
+  type Guidance,
   type RefineLine,
 } from "./prompt";
 import { fixRtlMasked } from "./bidi";
@@ -21,7 +25,10 @@ import type { GlossaryEntry } from "./glossary";
 import { toneInstruction } from "./tone";
 
 export interface TranslateParams {
+  /** The whole file, so a line can be given its neighbours as context. */
   cues: Cue[];
+  /** Translate only these lines (default: all). */
+  only?: ReadonlySet<Cue>;
   backend: ChatBackend;
   /** Display name, e.g. "English" or "Auto-detect". */
   sourceName: string;
@@ -51,8 +58,8 @@ export interface TranslateParams {
   /**
    * Run a second "refine" pass: after the draft is produced, the model reviews
    * each batch (source + draft) and returns an improved translation. ~Doubles
-   * the calls. Best-effort — a refinement that fails id/token validation is
-   * dropped and the first-pass draft is kept, so refine never makes output worse.
+   * the calls. Best-effort: a refinement that is missing or unusable is counted
+   * in `unrefined` and the first-pass draft is kept.
    */
   refine?: boolean;
   /**
@@ -65,7 +72,17 @@ export interface TranslateParams {
   signal?: AbortSignal;
 }
 
+export interface TranslateResult {
+  /** Lines without a usable translation: `status` is "failed", `flag` says why. */
+  failed: number;
+  /** Lines that kept their first draft because the refine pass gave nothing usable. */
+  unrefined: number;
+  /** The last error, when some lines failed. */
+  error?: unknown;
+}
+
 interface Prepared {
+  index: number;
   cue: Cue;
   masked: string;
   map: string[];
@@ -74,39 +91,95 @@ interface Prepared {
   draftMasked?: string;
 }
 
+const FLAG_TAGS = "Formatting tags were lost and put back by estimate. Check the styling.";
+const FLAG_ECHO = "Same text as the original. It may not have been translated.";
+const FLAG_REFUSAL = "This looks like a refusal by the model, not a translation.";
+
+const REFUSAL =
+  /\bas an ai\b|\bI(?:['’]m| am) (?:sorry|unable|not able)\b.*\b(?:translat|assist|help|content|request)|\bI (?:cannot|can['’]?t|won['’]t) (?:translate|assist|help with|provide|fulfil|comply)/i;
+
+/** Whether there is anything to see besides placeholders, spaces and direction marks. */
+const hasVisibleText = (masked: string) => /[\p{L}\p{N}\p{P}\p{S}]/u.test(stripTokens(masked));
+
 /**
- * Translate cues in place (mutates `cue.text`). Robustness path for weak local
- * models: validate by id and by formatting-token set; retry the failed subset;
- * finally translate stubborn lines one at a time (which always aligns), and
- * reconcile any missing tokens so styling is never lost.
+ * Whether a reply can be saved as the translation of `p`. `strict` also wants
+ * the tags in the source's order.
  */
-export async function translateCues(params: TranslateParams): Promise<void> {
-  const { cues, backend, sourceName, targetName } = params;
+function isUsable(p: Prepared, text: string, strict: boolean): boolean {
+  return (
+    hasVisibleText(text) &&
+    !/[⟦⟧]/.test(text.replace(tokenRe(), "")) && // a damaged placeholder
+    (!text.includes("(draft:") || p.masked.includes("(draft:")) && // our own refine prompt, repeated
+    tagsIntact(p.masked, text, p.map, strict)
+  );
+}
+
+/** Why a usable translation still needs a look, if it does. */
+function suspicion(p: Prepared, text: string): string | undefined {
+  const [source, target] = [stripTokens(p.masked), stripTokens(text)];
+  if (source === target) return FLAG_ECHO;
+  return REFUSAL.test(target) && !REFUSAL.test(source) ? FLAG_REFUSAL : undefined;
+}
+
+/**
+ * Translate cues in place: sets `text`, `status` and `flag`. Robustness path for
+ * weak local models: validate by id and by formatting-token set; retry the failed
+ * subset; finally translate stubborn lines one at a time (which always aligns),
+ * and reconcile any missing tokens so styling is not lost.
+ *
+ * A line that cannot be translated keeps its text and is marked "failed", and
+ * the run goes on. It throws when cancelled, when going on is pointless (see
+ * `isHopeless`), and when nothing at all could be translated.
+ */
+export async function translateCues(params: TranslateParams): Promise<TranslateResult> {
+  const { cues, only, backend, sourceName, targetName } = params;
   const batchSize = Math.max(1, params.batchSize ?? 10);
   const contextLines = Math.max(0, params.contextLines ?? 6);
   const maxRetries = Math.max(0, params.maxRetries ?? 2);
   const concurrency = Math.max(1, params.concurrency ?? 1);
   const retryDelayMs = params.retryDelayMs ?? 1000;
-  const tone = toneInstruction(params.tone ?? "");
+  const guidance: Guidance = {
+    contextNote: params.contextNote,
+    glossary: params.glossary,
+    tone: toneInstruction(params.tone ?? ""),
+  };
 
-  const prepared: Prepared[] = cues.map((cue) => {
+  const prepared: Prepared[] = cues.map((cue, index) => {
     // Translate from the immutable source (parsers always set it); `cue.text`
     // may already hold a previous translation or a manual edit.
     const { masked, map } = maskTags(cue.source ?? cue.text);
-    return { cue, masked, map, translatable: hasTranslatableText(masked) };
+    return { index, cue, masked, map, translatable: hasTranslatableText(masked) };
   });
+  const work = prepared.filter((p) => !only || only.has(p.cue));
+  const translatables = work.filter((p) => p.translatable);
+  for (const { cue } of translatables) cue.status = cue.flag = undefined;
 
-  const context: ContextPair[] = [];
-  const translatables = prepared.filter((p) => p.translatable);
+  const result: TranslateResult = { failed: 0, unrefined: 0 };
+  let translated = 0;
 
   // A refine pass adds one unit of work per translatable line.
-  const total = cues.length + (params.refine ? translatables.length : 0);
+  const total = work.length + (params.refine ? translatables.length : 0);
   // Lines with nothing to translate (music notes, numbers) are already "done".
-  let done = prepared.filter((p) => !p.translatable).length;
+  let done = work.length - translatables.length;
   params.onProgress?.(done, total);
+  const tick = () => params.onProgress?.(++done, total);
 
   const ensureNotAborted = () => {
     if (params.signal?.aborted) throw new DOMException("Translation cancelled", "AbortError");
+  };
+
+  /** Failed requests since the last line that worked. */
+  let failures = 0;
+  /** Note a failed request. True when the next one would most likely fail too. */
+  const isHopeless = (err: unknown): boolean => {
+    ensureNotAborted();
+    result.error = err;
+    failures++;
+    return (
+      !(err instanceof LlmError) ||
+      FATAL_STATUS.has(err.status ?? 0) ||
+      failures >= MAX_FAILURES * concurrency
+    );
   };
 
   /** Resolves after `ms`, or at once when the run is cancelled. */
@@ -154,62 +227,94 @@ export async function translateCues(params: TranslateParams): Promise<void> {
     p.cue.text = restoreTags(finalMasked, p.map);
   };
 
-  const commit = (p: Prepared, maskedTranslation: string) => {
+  const commit = (p: Prepared, maskedTranslation: string, flag = suspicion(p, maskedTranslation)) => {
     p.draftMasked = maskedTranslation;
     finalize(p, maskedTranslation);
-    // Context fed back to the model keeps the un-processed text (no stray controls).
-    context.push({ source: stripTokens(p.masked), target: stripTokens(maskedTranslation) });
-    done++;
-    params.onProgress?.(done, total);
+    p.cue.status = "done";
+    p.cue.flag = flag;
+    translated++;
+    failures = 0;
+    tick();
+  };
+
+  const fail = (p: Prepared, err: unknown) => {
+    p.cue.status = "failed";
+    p.cue.flag = `Not translated. ${err instanceof Error ? err.message : err}`;
+    result.failed++;
+    tick();
+  };
+
+  /** The nearest translated lines above `p`, in subtitle order, without markup. */
+  const contextFor = (p: Prepared): ContextPair[] => {
+    const pairs: ContextPair[] = [];
+    for (let i = p.index - 1; i >= 0 && pairs.length < contextLines; i--) {
+      const { cue, masked, translatable } = prepared[i];
+      const isTranslated = cue.status === "done" || cue.status === "edited";
+      if (!translatable || !isTranslated || cue.flag === FLAG_ECHO || cue.flag === FLAG_REFUSAL) continue;
+      const target = stripTokens(maskTags(cue.text.replace(BIDI_CONTROLS, "")).masked);
+      pairs.unshift({ source: stripTokens(masked), target });
+    }
+    return pairs;
   };
 
   // Translate a group; commit the good ones, return the lines still unresolved.
-  const runGroup = async (items: Prepared[], strict: boolean): Promise<Prepared[]> => {
+  const runGroup = async (items: Prepared[], strict: boolean, anyOrder: boolean): Promise<Prepared[]> => {
     const batch: BatchLine[] = items.map((p) => ({ id: p.cue.id, masked: p.masked }));
-    const messages = buildMessages(sourceName, targetName, batch, context.slice(-contextLines), strict, params.contextNote, params.glossary, tone);
+    const messages = buildMessages(sourceName, targetName, batch, contextFor(items[0]), strict, guidance);
     const map = parseTranslations(await chat(messages, items.length));
     return items.filter((p) => {
       const cand = map.get(p.cue.id);
-      if (cand === undefined || !sameTokens(p.masked, cand)) return true;
+      if (cand === undefined || !isUsable(p, cand, !anyOrder)) return true;
       commit(p, cand);
       return false;
     });
   };
 
-  // Final guarantee: one line at a time, reconciling tokens so it always completes.
+  // Last resort: one line at a time, putting lost tokens back where they fit best.
   const translateSingle = async (p: Prepared): Promise<void> => {
     const messages = buildMessages(
       sourceName,
       targetName,
       [{ id: p.cue.id, masked: p.masked }],
-      context.slice(-contextLines),
+      contextFor(p),
       true,
-      params.contextNote,
-      params.glossary,
-      tone,
+      guidance,
     );
     const reply = await chat(messages, 1);
-    const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply);
-    commit(p, sameTokens(p.masked, parsed) ? parsed : reconcileTokens(p.masked, parsed));
+    const parsed = parseTranslations(reply).get(p.cue.id) ?? lenientSingle(reply, p.masked);
+    if (isUsable(p, parsed, false)) return commit(p, parsed);
+    const repaired = reconcileTokens(p.masked, parsed, p.map);
+    if (!hasVisibleText(repaired)) throw new LlmError("The model returned no usable text.", "bad_response");
+    commit(p, repaired, suspicion(p, repaired) ?? FLAG_TAGS);
   };
 
   const processBatch = async (slice: Prepared[]): Promise<void> => {
     let todo = slice;
-    try {
-      for (let attempt = 0; attempt <= maxRetries && todo.length > 0; attempt++) {
-        ensureNotAborted();
-        todo = await runGroup(todo, attempt > 0);
+    for (let attempt = 0; attempt <= maxRetries && todo.length > 0; attempt++) {
+      ensureNotAborted();
+      try {
+        todo = await runGroup(todo, attempt > 0, attempt === maxRetries);
+      } catch (err) {
+        if (isHopeless(err)) throw err;
+        if ((err as LlmError).kind === "bad_response") continue;
+        if (isTimeout(err) && todo.length > 1) {
+          const half = Math.ceil(todo.length / 2);
+          await processBatch(todo.slice(0, half));
+          await processBatch(todo.slice(half));
+        } else {
+          for (const p of todo) fail(p, err);
+        }
+        return;
       }
-    } catch (err) {
-      if (!isTimeout(err) || todo.length < 2) throw err;
-      const half = Math.ceil(todo.length / 2);
-      await processBatch(todo.slice(0, half));
-      await processBatch(todo.slice(half));
-      return;
     }
     for (const p of todo) {
       ensureNotAborted();
-      await translateSingle(p);
+      try {
+        await translateSingle(p);
+      } catch (err) {
+        if (isHopeless(err)) throw err;
+        fail(p, err);
+      }
     }
   };
 
@@ -220,44 +325,53 @@ export async function translateCues(params: TranslateParams): Promise<void> {
 
   await runPool(concurrency, batches.length, (i) => processBatch(batches[i]));
 
-  // Second pass: ask the model to improve each batch's draft. Best-effort —
-  // one call per batch, no fallback; a refinement that fails id/token
-  // validation is dropped so the (already valid) first-pass draft is kept.
-  async function refineBatch(slice: Prepared[]): Promise<void> {
+  if (translated === 0 && result.error) throw result.error;
+  if (!params.refine) return result;
+
+  // Second pass: ask the model to improve each batch's draft. The drafts are
+  // good already, so no failure here (except a cancel) ends the run.
+  failures = 0;
+  let stopped = false;
+  const refineBatch = async (slice: Prepared[]): Promise<void> => {
     ensureNotAborted();
-    const batch: RefineLine[] = slice.map((p) => ({
-      id: p.cue.id,
-      source: p.masked,
-      draft: p.draftMasked ?? p.masked,
-    }));
-    const messages = buildRefineMessages(
-      sourceName,
-      targetName,
-      batch,
-      params.contextNote,
-      params.glossary,
-      tone,
-    );
-
-    let map: Map<string, string> | null = null;
-    try {
-      map = parseTranslations(await chat(messages, slice.length));
-    } catch (err) {
-      if (params.signal?.aborted) throw err;
-      // A flaky refine call must not discard good drafts: keep them, move on.
+    let map = new Map<string, string>();
+    if (slice.length > 0 && !stopped) {
+      const batch: RefineLine[] = slice.map((p) => ({
+        id: p.cue.id,
+        source: p.masked,
+        draft: p.draftMasked!,
+      }));
+      try {
+        const messages = buildRefineMessages(sourceName, targetName, batch, guidance);
+        map = parseTranslations(await chat(messages, slice.length));
+      } catch (err) {
+        stopped ||= isHopeless(err);
+        if (!stopped && isTimeout(err) && slice.length > 1) {
+          const half = Math.ceil(slice.length / 2);
+          await refineBatch(slice.slice(0, half));
+          return refineBatch(slice.slice(half));
+        }
+      }
     }
-
     for (const p of slice) {
-      const cand = map?.get(p.cue.id);
-      if (cand !== undefined && sameTokens(p.masked, cand)) finalize(p, cand);
-      done++;
-      params.onProgress?.(done, total);
+      const cand = map.get(p.cue.id);
+      if (cand !== undefined && isUsable(p, cand, false) && (!suspicion(p, cand) || cand === p.draftMasked)) {
+        finalize(p, cand);
+        if (cand !== p.draftMasked) p.cue.flag = undefined;
+        failures = 0;
+      } else {
+        result.unrefined++;
+      }
+      tick();
     }
-  }
+  };
 
-  if (params.refine) {
-    await runPool(concurrency, batches.length, (i) => refineBatch(batches[i]));
-  }
+  await runPool(concurrency, batches.length, async (i) => {
+    const drafted = batches[i].filter((p) => p.draftMasked !== undefined);
+    for (let n = drafted.length; n < batches[i].length; n++) tick(); // failed lines have no draft
+    await refineBatch(drafted);
+  });
+  return result;
 }
 
 /** Attempts beyond the first for a transient (network/timeout/5xx) error. */
@@ -266,6 +380,11 @@ const TRANSIENT_RETRIES = 2;
 const RATE_LIMIT_RETRIES = 6;
 /** A server that asks for more than this has run out of quota, not of breath. */
 const MAX_WAIT_MS = 120_000;
+
+/** Answers that the next request would get as well: key, credit, model name, quota. */
+const FATAL_STATUS = new Set([401, 402, 403, 404, 429]);
+/** Stop the run after this many failed requests in a row (per parallel request). */
+const MAX_FAILURES = 5;
 
 const isTimeout = (err: unknown) => err instanceof LlmError && err.kind === "timeout";
 
@@ -299,31 +418,4 @@ async function runPool(
   const workers = Math.max(1, Math.min(limit, jobs));
   await Promise.all(Array.from({ length: workers }, worker));
   if (failed) throw firstError;
-}
-
-/** Force `candidate` to carry exactly the formatting tokens of `sourceMasked`. */
-export function reconcileTokens(sourceMasked: string, candidate: string): string {
-  const TOKEN = /⟦(\d+)⟧/g;
-  const want = new Map<number, number>();
-  let m: RegExpExecArray | null;
-  while ((m = TOKEN.exec(sourceMasked))) want.set(Number(m[1]), (want.get(Number(m[1])) ?? 0) + 1);
-
-  const seen = new Map<number, number>();
-  let cleaned = candidate.replace(TOKEN, (whole, n: string) => {
-    const id = Number(n);
-    const allowed = want.get(id) ?? 0;
-    const used = seen.get(id) ?? 0;
-    if (used < allowed) {
-      seen.set(id, used + 1);
-      return whole;
-    }
-    return ""; // drop unknown/extra token
-  });
-
-  const missing: string[] = [];
-  for (const [id, cnt] of want) {
-    for (let k = seen.get(id) ?? 0; k < cnt; k++) missing.push(`⟦${id}⟧`);
-  }
-  if (missing.length) cleaned = cleaned.trimEnd() + missing.join("");
-  return cleaned;
 }

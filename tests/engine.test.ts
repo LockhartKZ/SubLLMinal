@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { LlmError, type ChatBackend, type ChatMessage } from "../src/lib/llm/client";
 import { parseTranslations } from "../src/lib/translate/prompt";
-import { translateCues, reconcileTokens } from "../src/lib/translate/engine";
+import { translateCues } from "../src/lib/translate/engine";
 import { RLE, LRE, PDF } from "../src/lib/translate/bidi";
 
 type Entry = { id: string; text: string };
@@ -103,8 +103,7 @@ describe("translateCues", () => {
       batchSize: 10,
       maxRetries: 1,
     });
-    expect(cues[0].text).toContain("{\\i1}");
-    expect(cues[0].text).toContain("{\\i0}");
+    expect(cues[0].text).toBe("{\\i1}HI{\\i0}");
   });
 
   it("passes prior translations as context on later batches", async () => {
@@ -362,12 +361,5 @@ describe("translateCues", () => {
         signal: ac.signal,
       }),
     ).rejects.toThrow();
-  });
-});
-
-describe("reconcileTokens", () => {
-  it("appends missing tokens and drops unknown ones", () => {
-    expect(reconcileTokens("⟦0⟧hi⟦1⟧", "HI")).toBe("HI⟦0⟧⟦1⟧");
-    expect(reconcileTokens("⟦0⟧hi", "X⟦0⟧⟦5⟧")).toBe("X⟦0⟧");
   });
 });

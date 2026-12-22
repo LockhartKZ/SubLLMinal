@@ -1,4 +1,5 @@
 import type { ChatMessage } from "../llm/client";
+import { normalizeMarkers } from "../subtitle/tags";
 import type { GlossaryEntry } from "./glossary";
 
 /**
@@ -30,19 +31,20 @@ export interface RefineLine {
   draft: string;
 }
 
-const ID_RE = /^\s*\[\[\s*([^\]]+?)\s*\]\]\s?(.*)$/;
+/** What the user told us about the material; the same for every prompt. */
+export interface Guidance {
+  contextNote?: string;
+  glossary?: GlossaryEntry[];
+  /** Resolved instruction from `tone.ts`; empty for the default tone. */
+  tone?: string;
+}
 
 function tag(id: string): string {
   return `[[${id}]]`;
 }
 
 /** Append the shared context-note / glossary / tone blocks (when present). */
-function pushGuidanceBlocks(
-  lines: string[],
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
-): void {
+function pushGuidanceBlocks(lines: string[], { contextNote, glossary, tone }: Guidance): void {
   const note = contextNote?.trim();
   if (note) {
     lines.push(
@@ -58,24 +60,21 @@ function pushGuidanceBlocks(
       ...glossary.map((g) => `- ${g.source} => ${g.target}`),
     );
   }
-  const tone = toneInstruction?.trim();
-  if (tone) lines.push(`Tone and register: ${tone}`);
+  if (tone?.trim()) lines.push(`Tone and register: ${tone.trim()}`);
 }
 
 export function buildSystemPrompt(
   sourceName: string,
   targetName: string,
   strict: boolean,
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): string {
   const from =
     sourceName.toLowerCase() === "auto-detect"
       ? "Detect the source language and translate"
       : `Translate from ${sourceName}`;
   const lines = [`You are a professional subtitle translator. ${from} to ${targetName}.`];
-  pushGuidanceBlocks(lines, contextNote, glossary, toneInstruction);
+  pushGuidanceBlocks(lines, guidance);
   lines.push(
     "Rules:",
     "- Translate the meaning naturally and concisely, the way real subtitles read.",
@@ -114,14 +113,12 @@ export function buildMessages(
   batch: BatchLine[],
   context: ContextPair[],
   strict = false,
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): ChatMessage[] {
   return [
     {
       role: "system",
-      content: buildSystemPrompt(sourceName, targetName, strict, contextNote, glossary, toneInstruction),
+      content: buildSystemPrompt(sourceName, targetName, strict, guidance),
     },
     { role: "user", content: buildUserPrompt(batch, context) },
   ];
@@ -132,16 +129,14 @@ export function buildMessages(
 export function buildRefineSystemPrompt(
   sourceName: string,
   targetName: string,
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): string {
   const from =
     sourceName.toLowerCase() === "auto-detect" ? "from the source language" : `from ${sourceName}`;
   const lines = [
     `You are a senior subtitle editor refining a draft translation ${from} into ${targetName}.`,
   ];
-  pushGuidanceBlocks(lines, contextNote, glossary, toneInstruction);
+  pushGuidanceBlocks(lines, guidance);
   lines.push(
     "Each line below is the original followed by a draft translation. Improve the draft:",
     "- Fix mistranslations, awkward phrasing, and wrong register or terminology.",
@@ -165,39 +160,77 @@ export function buildRefineMessages(
   sourceName: string,
   targetName: string,
   batch: RefineLine[],
-  contextNote?: string,
-  glossary?: GlossaryEntry[],
-  toneInstruction?: string,
+  guidance: Guidance = {},
 ): ChatMessage[] {
   return [
     {
       role: "system",
-      content: buildRefineSystemPrompt(sourceName, targetName, contextNote, glossary, toneInstruction),
+      content: buildRefineSystemPrompt(sourceName, targetName, guidance),
     },
     { role: "user", content: buildRefineUserPrompt(batch) },
   ];
 }
 
-/** Parse `[[id]] translation` lines into a map. First occurrence per id wins. */
+// ---- reading the reply --------------------------------------------------------
+
+/** Notes a model adds below its answer. */
+const NOTE = /^\W*(?:translator'?s? )?notes?\b.*:/i;
+
+/**
+ * Reduce a reply to lines that hold translations: no thinking, no code fences,
+ * markers in their exact form, each `[[id]]` at the start of its own line.
+ */
+function cleanReply(content: string): string[] {
+  const text = content
+    .replace(/<(think|thinking|thought|reasoning)>[\s\S]*?(?:<\/\1>|$)/gi, "")
+    // Some chat templates open the thinking block themselves: only the end shows.
+    .replace(/^[\s\S]*<\/(?:think|thinking|thought|reasoning)>/i, "");
+  return normalizeMarkers(text)
+    .split(/\r\n|[\n\r\u2028\u2029]/)
+    .map((line) => (/^\s*```/.test(line) ? "" : line.trim()))
+    .flatMap((line) => {
+      // Decoration around the id: `- `, `> `, `1. `, `**`, a backtick.
+      const m = /^(?:[>•*-]\s+|\d+[.)]\s*)*([*_`]{0,3})(\[\[\d+\]\].*)$/.exec(line);
+      if (!m) return [line];
+      const [, mark, rest] = m;
+      const closed = rest.replace(/^(\[\[\d+\]\])([*_`]*)/, "$1");
+      const body = mark && closed === rest && rest.endsWith(mark) ? rest.slice(0, -mark.length) : closed;
+      return body.replace(/(\S)\s*(\[\[\d+\]\])/g, "$1\n$2").split("\n");
+    });
+}
+
+/**
+ * Parse `[[id]] translation` lines into a map. The first occurrence of an id
+ * wins. A line that directly follows belongs to the same translation: models
+ * wrap long ones.
+ */
 export function parseTranslations(content: string): Map<string, string> {
   const out = new Map<string, string>();
-  for (const rawLine of content.split(/\r?\n/)) {
-    const m = ID_RE.exec(rawLine);
+  let open: string | null = null; // the id that a wrapped line would continue
+  for (const line of cleanReply(content)) {
+    // A colon right after the id is decoration; after a space it is text.
+    const m = /^\[\[(\d+)\]\](?:[:：](?=\s|$|\p{L}))?\s*(.*)$/u.exec(line);
     if (m) {
-      const id = m[1];
-      if (!out.has(id)) out.set(id, m[2].trim());
+      open = out.has(m[1]) ? null : m[1];
+      if (open !== null) out.set(open, m[2]);
+    } else if (!line || NOTE.test(line)) {
+      open = null;
+    } else if (open !== null) {
+      out.set(open, `${out.get(open)} ${line}`.trim());
     }
   }
   return out;
 }
 
-/** Lenient single-line extraction for the batch-size-1 fallback. */
-export function lenientSingle(content: string): string {
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const m = ID_RE.exec(line);
-    return (m ? m[2] : line).trim();
-  }
-  return content.trim();
+/**
+ * The translation in a reply to a one-line request, with or without an id: the
+ * first paragraph, minus an introduction such as "Here is the translation:".
+ */
+export function lenientSingle(content: string, source = ""): string {
+  const byId = parseTranslations(content).values().next();
+  if (!byId.done) return byId.value;
+  const text = cleanReply(content).join("\n").trim();
+  const paragraph = text.replace(/^[^\n]*[:：]\s*\n\s*(?=\S)/, "").split(/\n\s*\n/)[0];
+  const line = paragraph.replace(/\s*\n\s*/g, " ").trim();
+  return /^\d+[.)]/.test(source) ? line : line.replace(/^\d+[.)]\s+/, "");
 }

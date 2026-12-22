@@ -25,19 +25,14 @@
  * directional controls we (or an older version) added are stripped first.
  */
 
+import { BIDI_CONTROLS, LINE_BREAK, tokenRe } from "../subtitle/tags";
+
 /** RIGHT-TO-LEFT EMBEDDING — forces RTL base direction for a line. */
 export const RLE = "‫";
 /** LEFT-TO-RIGHT EMBEDDING — pins a Latin run as internally LTR. */
 export const LRE = "‪";
 /** POP DIRECTIONAL FORMATTING — closes an RLE or LRE. */
 export const PDF = "‬";
-
-/**
- * Every directional control we might have emitted, in this or an older version
- * (embeddings, marks, isolates). Stripped before re-processing so the transform
- * is idempotent and upgrades files translated by the old isolate-based code.
- */
-const OWN_CONTROLS = /[‪‫‬‎‏⁦⁧⁨⁩]/g;
 
 /**
  * A maximal LTR run: alphanumeric groups joined by single in-word separators
@@ -49,11 +44,8 @@ const LTR_RUN = /[A-Za-z0-9]+(?:[ '._/-][A-Za-z0-9]+)*/g;
 /** A run is only worth pinning if it actually contains a Latin letter. */
 const HAS_LATIN = /[A-Za-z]/;
 
-/** Formatting-token pattern shared with the engine's masking (`⟦n⟧`). */
-const TOKEN = /⟦(\d+)⟧/g;
-
 /** A masked token whose original is a hard/soft line break (new bidi paragraph). */
-const BREAK = /^(\\N|\\n|\r\n|\n)$/;
+const BREAK = new RegExp(`^(?:${LINE_BREAK.source})$`);
 
 /** Pin each Latin-letter run inside an LTR embedding (`LRE…PDF`). */
 export function embedLtrRuns(text: string): string {
@@ -67,7 +59,7 @@ export function embedLtrRuns(text: string): string {
  * pure-number lines are returned unchanged. Idempotent.
  */
 export function fixRtlLine(line: string): string {
-  const clean = line.replace(OWN_CONTROLS, ""); // drop our own controls first → idempotent
+  const clean = line.replace(BIDI_CONTROLS, ""); // drop our own controls first → idempotent
   if (!HAS_LATIN.test(clean)) return clean; // nothing that bidi can mis-order
   return `${RLE}${embedLtrRuns(clean)}${PDF}`;
 }
@@ -84,9 +76,7 @@ export function fixRtlMasked(masked: string, map: string[]): string {
   let out = "";
   let line = "";
   let last = 0;
-  let m: RegExpExecArray | null;
-  TOKEN.lastIndex = 0;
-  while ((m = TOKEN.exec(masked))) {
+  for (const m of masked.matchAll(tokenRe())) {
     if (BREAK.test(map[Number(m[1])] ?? "")) {
       line += masked.slice(last, m.index);
       out += fixRtlLine(line) + m[0]; // keep the break token outside the embedding

@@ -30,7 +30,7 @@ import {
   openSubtitle,
   loadPath,
   saveSubtitle,
-  defaultOutputName,
+  defaultOutputPath,
   revealInFolder,
   type LoadedFile,
 } from "./lib/io/files";
@@ -781,8 +781,7 @@ function replaceAll(): void {
 async function saveFile(): Promise<void> {
   if (!parsed || !loaded) return;
   try {
-    const name = defaultOutputName(loaded.name, settings.targetLang, parsed.format);
-    const path = await saveSubtitle(name, parsed.serialize(), parsed.format);
+    const path = await saveSubtitle(defaultOutputPath(loaded.path, outputLang()), parsed.serialize());
     if (path) {
       lastSavedPath = path;
       btn("openFolderBtn").disabled = false;

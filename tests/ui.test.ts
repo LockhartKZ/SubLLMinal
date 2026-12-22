@@ -343,6 +343,20 @@ describe("opening a file", () => {
   });
 });
 
+describe("saving", () => {
+  it("suggests the source's folder and the language of the last run", async () => {
+    await boot({ model: "m1", targetLang: "ar" });
+    await openFile(SRT("Hello"), "C:/subs/movie.en.srt");
+    await translateFile();
+    await set("targetLang", "fr");
+    click("saveBtn");
+    await flush();
+    expect(tauri.saveDialog).toEqual([
+      { defaultPath: "C:/subs/movie.ar.srt", filters: [{ name: "Subtitles", extensions: ["srt"] }] },
+    ]);
+  });
+});
+
 describe("find & replace", () => {
   it("does not touch formatting tags", async () => {
     await boot({ model: "m1", targetLang: "fr" });

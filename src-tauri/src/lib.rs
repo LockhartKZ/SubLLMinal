@@ -1,3 +1,4 @@
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
 use std::{
     fs,
@@ -49,9 +50,9 @@ fn decode_to_utf8(bytes: &[u8]) -> String {
                 if let Some(text) = decode_utf8(bytes) {
                     return text;
                 }
-                let mut detector = chardetng::EncodingDetector::new();
+                let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
                 detector.feed(bytes, true);
-                detector.guess(None, true)
+                detector.guess(None, Utf8Detection::Allow)
             }
         },
     };

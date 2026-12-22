@@ -494,7 +494,7 @@ function renderPreview(p: ParsedSubtitle): void {
     trans.className = "cell trans";
     const txt = document.createElement("div");
     txt.className = "txt";
-    txt.contentEditable = "true";
+    txt.contentEditable = "plaintext-only"; // no pasted formatting
     txt.addEventListener("blur", () => {
       const edited = txt.innerText.replace(/\n+$/, "");
       if (edited !== shownText(cue)) setUserText(cue, edited);
@@ -596,7 +596,7 @@ function setBusy(busy: boolean): void {
   if (busy) el("progressWrap").hidden = false;
   const body = el("previewBody");
   body.querySelectorAll<HTMLButtonElement>(".retrans").forEach((b) => (b.disabled = busy));
-  body.querySelectorAll<HTMLElement>(".txt").forEach((t) => (t.contentEditable = busy ? "false" : "true"));
+  body.querySelectorAll<HTMLElement>(".txt").forEach((t) => (t.contentEditable = busy ? "false" : "plaintext-only"));
 }
 
 async function browse(): Promise<void> {

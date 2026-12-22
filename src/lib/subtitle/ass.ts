@@ -102,7 +102,9 @@ export function parseAss(input: string): ParsedSubtitle {
     format: "ass",
     cues: entries.filter((e): e is Required<LineEntry> => !!e.cue).map((e) => e.cue),
     serialize(): string {
-      return entries.map((e) => (e.cue ? e.prefix! + e.cue.text : e.raw)).join("");
+      // A real line break would cut the text off: ASS writes breaks as `\N`.
+      const oneLine = (text: string) => text.replace(/\r\n|\r|\n/g, "\\N");
+      return entries.map((e) => (e.cue ? e.prefix! + oneLine(e.cue.text) : e.raw)).join("");
     },
   };
 }

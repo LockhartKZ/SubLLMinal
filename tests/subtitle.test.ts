@@ -144,6 +144,12 @@ describe("ass", () => {
     expect(p.cues[1].end).toBe(8500);
   });
 
+  it("writes a line break typed by the user as \\N", () => {
+    const p = parseAss(fixture("sample.ass"));
+    p.cues[0].text = "Bonjour\ntoi";
+    expect(parseAss(p.serialize()).cues.map((c) => c.text)).toEqual(["Bonjour\\Ntoi", p.cues[1].text]);
+  });
+
   it("keeps headers/styles/comments after translation", () => {
     const p = parseAss(fixture("sample.ass"));
     p.cues[0].text = "Hola, mundo!";

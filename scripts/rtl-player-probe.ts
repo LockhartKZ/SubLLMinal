@@ -1,7 +1,7 @@
 // Generates a single .srt that encodes ONE Arabic line (with embedded Latin
 // chess squares) six different ways, so a human can open it in VLC / MPC-HC and
 // report which encoding renders correctly and box-free. Run:
-//   npx vite-node scripts/rtl-player-probe.ts
+//   npm run script scripts/rtl-player-probe.ts
 import { writeFileSync } from "node:fs";
 
 // Control characters (with their code points, for the legend).

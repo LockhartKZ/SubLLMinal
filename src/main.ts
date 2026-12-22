@@ -7,7 +7,6 @@ import type { Cue } from "./lib/subtitle/types";
 import {
   INVALID_BASE_URL,
   LlmClient,
-  LlmError,
   normalizeBaseUrl,
   reasoningEffortFor,
   sendsKeyInClear,
@@ -91,11 +90,7 @@ function msg(err: unknown): string {
 }
 
 function isAbort(err: unknown): boolean {
-  // Cancelling mid-request surfaces as LlmError("aborted"), not a DOMException.
-  return (
-    (err instanceof DOMException && err.name === "AbortError") ||
-    (err instanceof LlmError && err.kind === "aborted")
-  );
+  return err instanceof DOMException && err.name === "AbortError"; // from the engine
 }
 
 let toastTimer: number | undefined;

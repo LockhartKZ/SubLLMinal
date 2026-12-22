@@ -3,8 +3,8 @@
 [![CI](https://github.com/LockhartKZ/SubLLMinal/actions/workflows/ci.yml/badge.svg)](https://github.com/LockhartKZ/SubLLMinal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A small cross-platform desktop app (**Windows, macOS, Linux**) that translates `.srt`
-and `.ass` subtitle files with an LLM — **local-first** (LM Studio, llama.cpp, Ollama)
+A small cross-platform desktop app (**Windows, macOS, Linux**) that translates `.srt`,
+`.ass` and `.ssa` subtitle files with an LLM — **local-first** (LM Studio, llama.cpp, Ollama)
 with optional cloud endpoints. It sends the dialogue a few lines at a time with prior
 lines as context, keeps all timing and styling intact, and supports right-to-left
 languages (Arabic, Persian, …).
@@ -37,8 +37,11 @@ languages (Arabic, Persian, …).
 - Lines are translated in small batches with an id on each line; the app checks the
   model returned every line with its formatting intact, and automatically retries —
   falling back to one-line-at-a-time — so even small local models finish cleanly.
+- A line that still fails is marked and the rest goes on. Press **Translate** again to do
+  only what is left.
+- ASS drawings and karaoke lines are left as they are.
 - Input files in any common encoding work — the app **auto-detects the encoding**
-  (UTF-8, UTF-8/UTF-16 with BOM, Windows-1256 Arabic, …) and always writes UTF-8.
+  (UTF-8, UTF-16, Windows-1256 Arabic, …) and always writes UTF-8.
 
 ## Get the app
 
@@ -53,22 +56,26 @@ install, copy it anywhere. (An installer, `SubLLMinal_<version>_x64-setup.exe`, 
 provided if you'd rather have a Start-menu shortcut.) Needs the Microsoft Edge
 **WebView2** runtime, which ships with Windows 11 and recent Windows 10.
 
+The app isn't code-signed, so Windows SmartScreen may say "Windows protected your PC" the
+first time. Click **More info ▸ Run anyway**.
+
 ### macOS
 Download **`SubLLMinal_<version>_universal.zip`** — one build that runs on both Intel
 and Apple Silicon. Double-click to unzip, then move **`SubLLMinal.app`** wherever you
-like. It uses the system WebKit, so there's nothing else to install.
+like. Needs macOS 12 or newer. It uses the system WebKit, so there's nothing else to install.
 
-The app isn't code-signed, so on first launch macOS Gatekeeper blocks it ("can't be
-opened" / "unidentified developer"). Clear it **once**, then it opens normally by
-double-click. Use whichever applies to your macOS:
+The app isn't notarized by Apple, so on first launch macOS Gatekeeper blocks it ("can't be
+opened", "unidentified developer" or "damaged"). Clear it **once**, then it opens normally
+by double-click:
 
+- **Any version (Terminal):** `xattr -dr com.apple.quarantine /path/to/SubLLMinal.app`
+  — removes the download quarantine so it launches directly. This is the only way if
+  macOS says the app is "damaged".
 - **macOS 15 Sequoia and newer:** double-click the app (it gets blocked), then open
   **System Settings ▸ Privacy & Security**, scroll to the message about `SubLLMinal`,
   and click **Open Anyway**.
 - **macOS 14 and earlier:** **right-click** (or Control-click) `SubLLMinal.app` ▸
   **Open** ▸ **Open**.
-- **Any version (Terminal):** `xattr -dr com.apple.quarantine /path/to/SubLLMinal.app`
-  — removes the download quarantine so it launches directly.
 
 ### Linux
 Download **`SubLLMinal_<version>_amd64.AppImage`**, make it executable, and run it:
@@ -85,10 +92,13 @@ need FUSE 2 once: `sudo apt install libfuse2t64` (older distros: `libfuse2`).
    - **LM Studio** — load a model, then Developer ▸ **Start Server** (`:1234`).
    - **llama.cpp** — run `llama-server` with your GGUF model (`:8080`).
    - **Ollama** — it serves an OpenAI-compatible API at `:11434`.
-2. **Open the app**, drag in a `.srt`/`.ass` file (or Browse).
+2. **Open the app**, drag in a `.srt`, `.ass` or `.ssa` file (or Browse).
 3. Pick the **From** and **To** languages.
 4. Open **Model & connection**, choose your endpoint preset, click **Test connection**
-   (this also lists the available models), pick a model.
+   (this also lists the available models), pick a model. The address and model are
+   remembered for each provider. API keys are kept until you close the app and are never
+   saved. *Temperature* can be left empty for models that refuse it, and *Timeout* raised
+   for slow ones.
 5. Optionally adjust **Translation options** — *Lines per batch* (how many lines go to
    the model at once), *Context lines* (how many already-translated lines to show it
    for continuity), and *Parallel requests* (batches translated at once — a big speedup
@@ -96,8 +106,11 @@ need FUSE 2 once: `sudo apt install libfuse2t64` (older distros: `libfuse2`).
 6. Optionally fill in **Context / notes for the model** — a short description of the
    movie/show so the model uses the right terminology. e.g. for a chess film: *"keep
    chess terms accurate (grandmaster, gambit) and leave move notation like Nf3, O-O
-   unchanged."* This is injected into the prompt for every batch.
-7. Click **Translate**, watch the side-by-side preview, then **Save…**.
+   unchanged."* This is injected into the prompt for every batch. A **Glossary** fixes
+   single terms, one `term = translation` per line (`->` or a tab works too).
+7. Click **Translate**, watch the side-by-side preview, then **Save…**. A ⚠ marks lines
+   worth a look: not translated, same as the original, repaired formatting, or too fast to
+   read. Point at it for the reason.
 
 > A capable, multilingual model gives much better results — especially for Arabic and
 > other RTL languages. Bigger/instruction-tuned models follow the formatting rules
@@ -106,9 +119,10 @@ need FUSE 2 once: `sudo apt install libfuse2t64` (older distros: `libfuse2`).
 ### Handy extras
 - **Edit any translation inline** — click a line in the Translation column and type; edits are saved with the file.
 - **Retranslate one line** — hover a line and click ↻ to redo just that line.
-- **Find & replace** across all translated lines.
+- **Translate again** without losing work — the app asks whether to do only what is left or everything.
+- **Find & replace** across all translated lines, without touching formatting tags.
 - **Recent files** dropdown to reopen quickly.
-- **Keyboard shortcuts:** `Ctrl+O` open · `Ctrl+Enter` translate · `Esc` cancel · `Ctrl+S` save.
+- **Keyboard shortcuts:** `Ctrl+O` open · `Ctrl+Enter` translate · `Esc` cancel · `Ctrl+S` save · `Ctrl +`/`Ctrl -` zoom.
 - **Open folder** after saving reveals the file in your file manager (Explorer/Finder/…).
 - The dot next to **Model & connection** turns green when your endpoint is reachable (auto-checked on launch).
 - Input subtitles in any common encoding are auto-detected; output is UTF-8.
@@ -116,8 +130,8 @@ need FUSE 2 once: `sudo apt install libfuse2t64` (older distros: `libfuse2`).
 ## For developers
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) 18+
-- [Rust](https://www.rust-lang.org/tools/install) (rustup) — to build the native shell
+- [Node.js](https://nodejs.org/) 24.15+ (or 22.22.2+)
+- [Rust](https://www.rust-lang.org/tools/install) 1.94+ (rustup) — to build the native shell
 - Platform toolchain for the native shell:
   - **Windows** — **MSVC C++ Build Tools** (the “Desktop development with C++” workload
     from the Visual Studio Build Tools; Rust uses its linker) + the WebView2 runtime
@@ -135,7 +149,8 @@ npm run typecheck     # tsc --noEmit
 npm run dev           # frontend only, in a browser (Tauri features inert)
 npm run tauri dev     # the real desktop app
 npm run tauri build   # native bundle under src-tauri/target/release/bundle/
-npx vite-node scripts/live-translate.ts   # end-to-end check vs a running local LLM
+npm run script scripts/live-translate.ts  # end-to-end check vs a running local LLM
+(cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings)
 ```
 
 Portable, no-installer builds per OS (the bundler emits these directly):
@@ -149,17 +164,21 @@ npm run tauri build -- --bundles appimage
 ```
 
 ### Releasing
-Pushing a `v*` tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) runs
-[`.github/workflows/release.yml`](.github/workflows/release.yml): it builds all three
-OSes and attaches the portable artifacts to a **draft** GitHub Release for review
-before you publish. Mac/Linux can't be built from Windows, so CI is the path for them.
+Set the new version in `package.json` and `src-tauri/Cargo.toml` (the app reads it from
+`package.json`), then push the matching `v*` tag (e.g. `git tag v0.2.0 && git push origin
+v0.2.0`). [`.github/workflows/release.yml`](.github/workflows/release.yml) stops if they
+differ, runs the CI checks, builds all three OSes and attaches the portable artifacts to a
+**draft** GitHub Release for review before you publish. Running it again replaces the files
+of a draft, never those of a published release. Mac/Linux can't be built from Windows, so
+CI is the path for them.
 
 ### First-time native shell
 The `src-tauri/` folder is generated once with `npm run tauri init` (after Rust is
 installed), then the HTTP/dialog/store/opener plugins are registered and their
 permissions added under `src-tauri/capabilities/`. File read/write is a pair of custom
-Rust commands (`read_text_file`/`write_text_file`) rather than the fs plugin, and
-`read_text_file` auto-detects the input encoding. The opener plugin is granted only
+Rust commands (`read_text_file`/`write_text_file`) rather than the fs plugin. They accept
+only `.srt`, `.ass` and `.ssa` files; reading auto-detects the encoding, and writing
+replaces the old file only once the new one is complete. The opener plugin is granted only
 `reveal-item-in-dir` (the “Open folder” button), nothing broader.
 
 ## Project layout

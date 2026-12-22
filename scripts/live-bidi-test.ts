@@ -1,5 +1,5 @@
 // Manual end-to-end check for the RTL bidi fix against a real local LLM.
-//   npx vite-node scripts/live-bidi-test.ts
+//   npm run script scripts/live-bidi-test.ts
 // Env overrides: LLM_URL, LLM_MODEL
 // Translates chess-notation lines (English text + Latin tokens like H1/Nf3) to
 // Arabic twice — once with the fix off (rtl:false) and once on (rtl:true) — and

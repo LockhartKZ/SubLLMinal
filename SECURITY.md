@@ -16,15 +16,18 @@ When reporting, please include:
 
 ## Scope and threat model
 
-This is a local-first Windows desktop app (Tauri). A few things are intentional and
+This is a local-first desktop app for Windows, macOS and Linux (Tauri). A few things are intentional and
 **not** vulnerabilities on their own:
 
 - **The app sends dialogue text to the LLM endpoint you configure.** That endpoint —
   local or cloud — is trusted by you. Choose endpoints you trust; an API key is sent
-  only as a `Bearer` header to the base URL you set.
+  only as a `Bearer` header to the base URL you set. Each provider has its own key, and
+  changing the server's address clears it. The app warns when a key would go to a remote
+  address over plain `http://`.
 - **The app reads and writes the subtitle files you pick** via native open/save
-  dialogs. It does not open files on its own.
-- **The API key is kept in memory only.** It is never written to disk or committed;
+  dialogs, drag-and-drop or the recent files list. It does not open files on its own, and
+  the two commands behind this accept only `.srt`, `.ass` and `.ssa` files.
+- **API keys are kept in memory only.** They are never written to disk or committed;
   all other settings persist via the Tauri store.
 
 Things we *do* care about, for example: a crafted subtitle file causing code

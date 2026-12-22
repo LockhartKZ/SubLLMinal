@@ -102,8 +102,16 @@ describe("release workflow hardening", () => {
     expect(releaseYml).not.toMatch(/write-all/);
   });
 
+  it("builds only after the CI jobs pass", () => {
+    expect(releaseYml).toMatch(/^ {2}test:\s*\n\s*uses: \.\/\.github\/workflows\/ci\.yml\s*$/m);
+    expect(releaseYml).toMatch(/^ {2}build:[\s\S]*?needs: test\s*$/m);
+    expect(ciYml).toMatch(/cargo test/);
+    expect(ciYml).toMatch(/cargo clippy .*-D warnings/);
+  });
+
   it("pins every external action to a full commit SHA", () => {
-    const refs = [...releaseYml.matchAll(/uses:\s*(\S+)/g)].map((m) => m[1]);
+    // `./…` is this repo's own workflow, taken from the same commit.
+    const refs = [...(ciYml + releaseYml).matchAll(/uses:\s*(?!\.\/)(\S+)/g)].map((m) => m[1]);
     expect(refs.length).toBeGreaterThan(0);
     for (const ref of refs) {
       // owner/repo[/path]@<40-hex-sha> — a branch/tag ref would not match.
